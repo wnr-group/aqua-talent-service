@@ -67,5 +67,12 @@ ActiveSubscriptionSchema.index(
   { paymentRecordId: 1 },
   { unique: true, partialFilterExpression: { paymentRecordId: { $type: 'objectId' } } }
 );
+// A subscription can be replaced by at most one other, so two payments upgrading the same
+// student at the same time cannot both branch off the same subscription. The loser is told
+// to retry and then upgrades from the winner.
+ActiveSubscriptionSchema.index(
+  { previousSubscriptionId: 1 },
+  { unique: true, partialFilterExpression: { previousSubscriptionId: { $type: 'objectId' } } }
+);
 
 module.exports = mongoose.model('ActiveSubscription', ActiveSubscriptionSchema);

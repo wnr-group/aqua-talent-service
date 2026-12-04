@@ -168,6 +168,13 @@ const createSamePlanError = () => {
   return error;
 };
 
+const createUpgradeInProgressError = () => {
+  const error = new Error('Another subscription change for this account is still being completed. Please try again shortly.');
+  error.statusCode = 409;
+  error.code = 'UPGRADE_IN_PROGRESS';
+  return error;
+};
+
 const loadCurrentSubscription = (student) => ActiveSubscription.findOne({
   _id: student.currentSubscriptionId,
   studentId: student._id,
@@ -274,6 +281,17 @@ const createOrUpgradeSubscriptionForStudent = async ({
       currentSubscription = await loadCurrentSubscription(student);
 
       if (currentSubscription) {
+        // Do not upgrade from a subscription whose own payment is still being fulfilled: it
+        // may not have received its zones and add-ons yet, so they would be lost on carry-over.
+        // The retry runs once that fulfilment has completed.
+        if (currentSubscription.paymentRecordId) {
+          const currentPayment = await PaymentRecord.findById(currentSubscription.paymentRecordId).select('status');
+
+          if (currentPayment && currentPayment.status !== 'completed') {
+            throw createUpgradeInProgressError();
+          }
+        }
+
         // Block same plan purchase
         if (isSamePlanBlocked(currentSubscription, service)) {
           throw createSamePlanError();
@@ -316,15 +334,19 @@ const createOrUpgradeSubscriptionForStudent = async ({
       });
       created = true;
     } catch (error) {
-      // Another attempt for the same payment created it first (unique paymentRecordId).
-      if (!paymentRecordId || error.code !== 11000) {
+      if (error.code !== 11000) {
         throw error;
       }
 
-      subscription = await ActiveSubscription.findOne({ paymentRecordId });
+      // A duplicate key means one of two things. Either another attempt for the SAME payment
+      // created the subscription first (resume it), or a DIFFERENT payment is already
+      // replacing the same previous subscription (unique previousSubscriptionId). In that
+      // case nothing was written here: report a retryable conflict and the retry upgrades
+      // from the subscription the other payment created.
+      subscription = paymentRecordId ? await ActiveSubscription.findOne({ paymentRecordId }) : null;
 
       if (!subscription) {
-        throw error;
+        throw createUpgradeInProgressError();
       }
     }
   }
