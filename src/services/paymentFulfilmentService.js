@@ -116,7 +116,9 @@ const checkGatewayPayment = (record, payment, source) => {
     return { kind: 'not_ready', reason: 'MISSING_PAYMENT_DETAILS' };
   }
 
-  if (payment.order_id && payment.order_id !== record.razorpayOrderId) {
+  // The gateway payment must name an order and it must be exactly this record's order. A
+  // payment with no order id is never accepted.
+  if (!payment.order_id || payment.order_id !== record.razorpayOrderId) {
     return { kind: 'mismatch', reason: 'ORDER_MISMATCH' };
   }
 
@@ -320,12 +322,36 @@ const grantAddon = async (record) => {
 const grantPayPerJob = async (record) => {
   const metadata = record.metadata || {};
 
-  const purchase = metadata.purchaseId
+  let purchase = metadata.purchaseId
     ? await PayPerJobPurchase.findById(metadata.purchaseId)
     : await PayPerJobPurchase.findOne({
       studentId: record.studentId,
       razorpayOrderId: record.razorpayOrderId
     });
+
+  // The record is the first durable write for an order; the purchase may not exist yet (the
+  // order was created but the purchase write never happened). Create it under the id
+  // reserved in the record's metadata: a second creator hits the duplicate _id, so one order
+  // can never end up with two purchases.
+  if (!purchase && metadata.purchaseId && metadata.jobPostingId) {
+    try {
+      await PayPerJobPurchase.create({
+        _id: metadata.purchaseId,
+        studentId: record.studentId,
+        jobPostingId: metadata.jobPostingId,
+        amount: record.amount,
+        currency: record.currency,
+        razorpayOrderId: record.razorpayOrderId,
+        status: 'pending'
+      });
+    } catch (error) {
+      if (error.code !== 11000) {
+        throw error;
+      }
+    }
+
+    purchase = await PayPerJobPurchase.findById(metadata.purchaseId);
+  }
 
   if (!purchase) {
     throw new Error('Pay-per-job purchase not found for payment record');

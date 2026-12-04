@@ -137,72 +137,123 @@ const createPendingPaymentRecord = ({
     amount: order.amount,
     currency: order.currency
   }
+}).catch((error) => {
+  // The gateway order exists but its record was not saved. The student is not given the order
+  // id (the request fails), and if it is ever paid, verify or the webhook rebuilds the record
+  // from the order notes (ensureRecordForOrder). Log it so it can be traced.
+  console.error(JSON.stringify({
+    event: 'payment_record_write_failed',
+    orderId: order.id,
+    type: purchaseType,
+    error: String(error && error.message).slice(0, 200)
+  }));
+  throw error;
 });
 
-// Orders placed before records were created at order time (add-ons and pay-per-job) have no
-// PaymentRecord. Build one from what was stored then so such an in-flight order can still
-// be verified and fulfilled.
-const findOrCreateRecordForOrder = async (student, orderId) => {
-  const existing = await PaymentRecord.findOne({ studentId: student._id, razorpayOrderId: orderId });
+// Rebuilds the PaymentRecord for an order that has none. That happens for orders placed before
+// records were created at order time, and for an order Razorpay created but whose record write
+// then failed. Everything needed is on the order's notes, which OUR server set when it created
+// the order, so a later verify or webhook can still fulfil the payment instead of losing it.
+// `student` is given for checkout (the order must belong to them); the webhook resolves the
+// student from the notes. Creating the record is the serialisation point: the unique
+// razorpayOrderId means concurrent callers end up with one record. Returns null only when the
+// order is genuinely not ours or does not exist; any other failure is thrown so the caller
+// does not acknowledge a payment it could not account for.
+const ensureRecordForOrder = async ({ orderId, student = null }) => {
+  const existing = await PaymentRecord.findOne({
+    razorpayOrderId: orderId,
+    ...(student ? { studentId: student._id } : {})
+  });
 
   if (existing) {
     return existing;
   }
 
+  let owner = student;
   let seed = null;
-  const purchase = await PayPerJobPurchase.findOne({ studentId: student._id, razorpayOrderId: orderId });
 
-  if (purchase) {
-    seed = {
-      purchaseType: 'pay_per_job',
-      amount: purchase.amount,
-      currency: purchase.currency,
-      metadata: { jobPostingId: purchase.jobPostingId, purchaseId: purchase._id }
-    };
-  } else {
+  // Pay-per-job orders placed before this change have a purchase but no record.
+  if (student) {
+    const purchase = await PayPerJobPurchase.findOne({ studentId: student._id, razorpayOrderId: orderId });
+
+    if (purchase) {
+      seed = {
+        purchaseType: 'pay_per_job',
+        amount: purchase.amount,
+        currency: purchase.currency,
+        metadata: { jobPostingId: String(purchase.jobPostingId), purchaseId: String(purchase._id) }
+      };
+    }
+  }
+
+  if (!seed) {
     let order = null;
 
     try {
       order = await getRazorpayInstance().orders.fetch(orderId);
     } catch (fetchError) {
-      return null;
+      // Razorpay says the order does not exist: not ours. Anything else (network, gateway)
+      // must not be treated as "unknown order".
+      if (fetchError.statusCode === 400 || fetchError.statusCode === 404) {
+        return null;
+      }
+
+      throw fetchError;
     }
 
     const notes = (order && order.notes) || {};
-    const purchaseType = notes.type === 'zone_addon' || notes.type === 'jobs_addon' ? notes.type : null;
 
-    if (!purchaseType || notes.studentId !== String(student._id)) {
+    if (!notes.studentId || (student && notes.studentId !== String(student._id))) {
       return null;
     }
 
-    let zoneIds = [];
+    owner = owner || await Student.findById(notes.studentId);
 
-    if (purchaseType === 'zone_addon' && notes.zoneIds && notes.zoneIds !== 'all') {
-      try {
-        zoneIds = JSON.parse(notes.zoneIds);
-      } catch (parseError) {
-        return null;
-      }
+    if (!owner) {
+      return null;
     }
 
-    seed = {
-      purchaseType,
-      amount: order.amount / 100,
-      currency: order.currency,
-      metadata: { addonId: notes.addonId, zoneIds }
-    };
+    const base = { amount: order.amount / 100, currency: order.currency };
+
+    if (notes.type === 'jobs_addon') {
+      seed = { ...base, purchaseType: 'jobs_addon', metadata: { addonId: notes.addonId } };
+    } else if (notes.type === 'zone_addon') {
+      let zoneIds = [];
+
+      if (notes.zoneIds && notes.zoneIds !== 'all') {
+        try {
+          zoneIds = JSON.parse(notes.zoneIds);
+        } catch (parseError) {
+          return null;
+        }
+      }
+
+      seed = { ...base, purchaseType: 'zone_addon', metadata: { addonId: notes.addonId, zoneIds } };
+    } else if (notes.type === 'pay_per_job' && notes.jobPostingId) {
+      // The purchase id is reserved here and the purchase itself is created idempotently by
+      // fulfilment, so recovery can never produce two purchases for one order.
+      seed = {
+        ...base,
+        purchaseType: 'pay_per_job',
+        metadata: { jobPostingId: String(notes.jobPostingId), purchaseId: String(new mongoose.Types.ObjectId()) }
+      };
+    } else if (!notes.type && notes.serviceId) {
+      seed = { ...base, purchaseType: 'subscription', serviceId: notes.serviceId };
+    } else {
+      return null;
+    }
   }
 
   try {
     return await createPendingPaymentRecord({
-      studentId: student._id,
+      studentId: owner._id,
       order: { id: orderId },
       ...seed
     });
   } catch (error) {
-    // A concurrent verify created it first.
+    // A concurrent verify or webhook created it first.
     if (error.code === 11000) {
-      return PaymentRecord.findOne({ studentId: student._id, razorpayOrderId: orderId });
+      return PaymentRecord.findOne({ razorpayOrderId: orderId });
     }
 
     throw error;
@@ -266,7 +317,7 @@ const verifyAndFulfil = async (req, res, { allowedTypes, failureMessage, buildSu
       return res.status(404).json({ error: 'Student not found' });
     }
 
-    const record = await findOrCreateRecordForOrder(student, orderId);
+    const record = await ensureRecordForOrder({ orderId, student });
 
     if (!record) {
       return res.status(404).json({ error: 'Payment record not found for this order' });
@@ -594,7 +645,10 @@ exports.handleWebhook = async (req, res) => {
       return res.status(200).json({ received: true });
     }
 
-    const paymentRecord = await PaymentRecord.findOne({ razorpayOrderId });
+    // A paid order with no record (its record write failed after Razorpay created the order,
+    // or it predates records) is rebuilt from the order notes, never silently acknowledged.
+    const paymentRecord = (await PaymentRecord.findOne({ razorpayOrderId }))
+      || (await ensureRecordForOrder({ orderId: razorpayOrderId }));
 
     if (!paymentRecord) {
       console.log('No PaymentRecord found for order:', razorpayOrderId);
@@ -770,16 +824,11 @@ exports.initiatePayPerJob = async (req, res) => {
       }
     });
 
-    // One purchase per order. An earlier order is never overwritten, so a payment made on
-    // it can still be matched to its purchase.
-    const purchase = await PayPerJobPurchase.create({
-      studentId: student._id,
-      jobPostingId: jobId,
-      amount,
-      currency,
-      razorpayOrderId: order.id,
-      status: 'pending'
-    });
+    // The payment record is written FIRST: it is what lets a later verify or webhook fulfil
+    // this order. The purchase id is reserved in its metadata, and fulfilment creates the
+    // purchase under that id if this request fails before writing it, so one order can never
+    // end up with two purchases and an earlier order is never overwritten.
+    const purchaseId = new mongoose.Types.ObjectId();
 
     await createPendingPaymentRecord({
       studentId: student._id,
@@ -787,7 +836,17 @@ exports.initiatePayPerJob = async (req, res) => {
       amount,
       currency,
       order,
-      metadata: { jobPostingId: String(jobId), purchaseId: String(purchase._id) }
+      metadata: { jobPostingId: String(jobId), purchaseId: String(purchaseId) }
+    });
+
+    const purchase = await PayPerJobPurchase.create({
+      _id: purchaseId,
+      studentId: student._id,
+      jobPostingId: jobId,
+      amount,
+      currency,
+      razorpayOrderId: order.id,
+      status: 'pending'
     });
 
     res.json({
