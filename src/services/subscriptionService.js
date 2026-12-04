@@ -50,7 +50,6 @@ const checkSubscriptionStatus = async (studentId) => {
   }
 
   const now = new Date();
-  const gracePeriodEnd = toGracePeriodEnd(subscription.endDate);
 
   if (subscription.status === 'cancelled') {
     return {
@@ -62,10 +61,17 @@ const checkSubscriptionStatus = async (studentId) => {
     };
   }
 
-  const inGracePeriod = subscription.endDate < now && now <= gracePeriodEnd;
-  const isActive = subscription.status === 'active' && (subscription.endDate >= now || inGracePeriod);
+  // Quota-based subscriptions (paid purchases and admin-assigned plans) are created
+  // with endDate: null and never expire by date. Only a subscription that actually
+  // has an endDate can lapse; treating null as a past date would mark every paid
+  // plan as expired the first time its status is read.
+  const hasEndDate = Boolean(subscription.endDate);
+  const gracePeriodEnd = hasEndDate ? toGracePeriodEnd(subscription.endDate) : null;
 
-  if (!isActive && subscription.status !== 'expired' && subscription.endDate < now) {
+  const inGracePeriod = hasEndDate && subscription.endDate < now && now <= gracePeriodEnd;
+  const isActive = subscription.status === 'active' && (!hasEndDate || subscription.endDate >= now || inGracePeriod);
+
+  if (hasEndDate && !isActive && subscription.status !== 'expired' && subscription.endDate < now) {
     await ActiveSubscription.updateOne(
       { _id: subscription._id },
       { $set: { status: 'expired' } }
