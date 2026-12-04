@@ -16,6 +16,13 @@ const SubscriptionAddonSchema = new mongoose.Schema({
     ref: 'PaymentRecord',
     default: null
   },
+  // Grant ledger: every payment that has been counted into quantity. A grant only applies
+  // when its payment is not already listed, so retrying a fulfilment can never add the
+  // same payment twice. Documents created before this field existed simply have none.
+  paymentRecordIds: {
+    type: [mongoose.Schema.Types.ObjectId],
+    default: []
+  },
   quantity: {
     type: Number,
     required: true,
