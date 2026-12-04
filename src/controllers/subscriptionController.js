@@ -159,6 +159,72 @@ exports.getCurrentSubscription = async (req, res) => {
   }
 };
 
+const SAME_PLAN_ACTIVE_MESSAGE = 'You already have an active subscription to this plan with remaining applications. Please use your current quota or upgrade to a different plan.';
+
+const createSamePlanError = () => {
+  const error = new Error(SAME_PLAN_ACTIVE_MESSAGE);
+  error.statusCode = 400;
+  error.code = 'SAME_PLAN_ACTIVE';
+  return error;
+};
+
+const loadCurrentSubscription = (student) => ActiveSubscription.findOne({
+  _id: student.currentSubscriptionId,
+  studentId: student._id,
+  status: { $in: ['active', 'pending'] }
+}).populate('serviceId', 'maxApplications');
+
+// The same-plan rule: a student whose current subscription is this plan and who still has
+// applications left (or is unlimited) cannot buy it again. This is the single place the
+// rule lives; order creation and subscription creation both use it.
+const isSamePlanBlocked = (currentSubscription, service) => {
+  if (currentSubscription.serviceId._id.toString() !== service._id.toString()) {
+    return false;
+  }
+
+  const currentMax = currentSubscription.serviceId.maxApplications;
+  const used = currentSubscription.applicationsUsed || 0;
+  const remaining = currentMax === null ? Infinity : currentMax - used;
+
+  return remaining > 0 || currentMax === null;
+};
+
+// Returns the SAME_PLAN_ACTIVE error when buying this plan is not allowed right now, else
+// null. Payment order creation uses it to reject the purchase before the student pays.
+const getSamePlanConflict = async (student, service) => {
+  if (!student?.currentSubscriptionId) {
+    return null;
+  }
+
+  const currentSubscription = await loadCurrentSubscription(student);
+
+  return currentSubscription && isSamePlanBlocked(currentSubscription, service)
+    ? createSamePlanError()
+    : null;
+};
+
+exports.getSamePlanConflict = getSamePlanConflict;
+
+// Resuming an interrupted upgrade: only point the student at this subscription if they have
+// not already moved on to a newer one in the meantime.
+const resumeStudentPointer = async (student, subscription, tier) => {
+  const fresh = await Student.findById(student._id).select('currentSubscriptionId');
+  const pointerId = fresh && fresh.currentSubscriptionId;
+
+  if (pointerId && String(pointerId) !== String(subscription._id)) {
+    const pointed = await ActiveSubscription.findById(pointerId).select('createdAt');
+
+    if (pointed && pointed.createdAt > subscription.createdAt) {
+      return;
+    }
+  }
+
+  await Student.updateOne(
+    { _id: student._id },
+    { $set: { currentSubscriptionId: subscription._id, subscriptionTier: tier } }
+  );
+};
+
 const createOrUpgradeSubscriptionForStudent = async ({
   student,
   service,
@@ -166,7 +232,10 @@ const createOrUpgradeSubscriptionForStudent = async ({
   currency = 'USD',
   gatewayResponse = null,
   createPaymentRecord = true,
-  paymentAmount = null
+  paymentAmount = null,
+  // Set by payment fulfilment. Makes this function safe to retry for the same payment:
+  // one payment creates at most one subscription, and an interrupted attempt is resumed.
+  paymentRecordId = null
 }) => {
   if (!student) {
     const error = new Error('Student not found');
@@ -187,87 +256,89 @@ const createOrUpgradeSubscriptionForStudent = async ({
   }
 
   const now = new Date();
+  const tier = service.tier === 'free' ? 'free' : 'paid';
   let remainingApplications = 0;
-  let addonZonesToPreserve = [];
   let currentSubscription = null;
+  let subscription = null;
+  let created = false;
 
-  // Check current subscription if exists
-  if (student.currentSubscriptionId) {
-    currentSubscription = await ActiveSubscription.findOne({
-      _id: student.currentSubscriptionId,
-      studentId: student._id,
-      status: { $in: ['active', 'pending'] }
-    }).populate('serviceId', 'maxApplications');
+  // An earlier attempt for this payment may already have created the subscription (for
+  // example the process stopped before the remaining steps finished).
+  if (paymentRecordId) {
+    subscription = await ActiveSubscription.findOne({ paymentRecordId });
+  }
 
-    if (currentSubscription) {
-      // Block same plan purchase
-      if (currentSubscription.serviceId._id.toString() === service._id.toString()) {
+  if (!subscription) {
+    // Check current subscription if exists
+    if (student.currentSubscriptionId) {
+      currentSubscription = await loadCurrentSubscription(student);
+
+      if (currentSubscription) {
+        // Block same plan purchase
+        if (isSamePlanBlocked(currentSubscription, service)) {
+          throw createSamePlanError();
+        }
+
+        // Calculate remaining applications to stack
         const currentMax = currentSubscription.serviceId.maxApplications;
         const used = currentSubscription.applicationsUsed || 0;
-        const remaining = currentMax === null ? Infinity : currentMax - used;
 
-        if (remaining > 0 || currentMax === null) {
-          const error = new Error('You already have an active subscription to this plan with remaining applications. Please use your current quota or upgrade to a different plan.');
-          error.statusCode = 400;
-          error.code = 'SAME_PLAN_ACTIVE';
-          throw error;
+        if (currentMax !== null) {
+          // Include unused addon credits in the carry-over so they are not lost on upgrade.
+          // Previously this used only currentMax (base limit), causing addon credits to be
+          // silently discarded when the student upgraded or renewed their plan.
+          const { getAdditionalJobCredits } = require('../services/zonePricingService');
+          const addonCredits = await getAdditionalJobCredits(currentSubscription._id);
+          const oldStackedApps = currentSubscription.stackedApplications || 0;
+          const effectiveMax = currentMax + oldStackedApps + addonCredits;
+          remainingApplications = Math.max(0, effectiveMax - used);
         }
+        // If currentMax is null (unlimited), we don't carry over anything special
+      }
+    }
+
+    // Create the new subscription FIRST, with the stacked quota, the payment it belongs to
+    // and the subscription it replaces. Everything after this is idempotent and is resumed
+    // from these fields if the process stops part-way, so a student is never left with
+    // neither the old nor the new subscription.
+    try {
+      subscription = await ActiveSubscription.create({
+        studentId: student._id,
+        serviceId: service._id,
+        startDate: now,
+        endDate: null, // Quota-based, not time-based
+        status: 'active',
+        autoRenew: false,
+        applicationsUsed: 0,
+        stackedApplications: remainingApplications,
+        paymentRecordId,
+        previousSubscriptionId: currentSubscription ? currentSubscription._id : null
+      });
+      created = true;
+    } catch (error) {
+      // Another attempt for the same payment created it first (unique paymentRecordId).
+      if (!paymentRecordId || error.code !== 11000) {
+        throw error;
       }
 
-      // Calculate remaining applications to stack
-      const currentMax = currentSubscription.serviceId.maxApplications;
-      const used = currentSubscription.applicationsUsed || 0;
+      subscription = await ActiveSubscription.findOne({ paymentRecordId });
 
-      if (currentMax !== null) {
-        // Include unused addon credits in the carry-over so they are not lost on upgrade.
-        // Previously this used only currentMax (base limit), causing addon credits to be
-        // silently discarded when the student upgraded or renewed their plan.
-        const { getAdditionalJobCredits } = require('../services/zonePricingService');
-        const addonCredits = await getAdditionalJobCredits(currentSubscription._id);
-        const oldStackedApps = currentSubscription.stackedApplications || 0;
-        const effectiveMax = currentMax + oldStackedApps + addonCredits;
-        remainingApplications = Math.max(0, effectiveMax - used);
+      if (!subscription) {
+        throw error;
       }
-      // If currentMax is null (unlimited), we don't carry over anything special
-
-      // Get addon-purchased zones to preserve
-      const SubscriptionZone = require('../models/SubscriptionZone');
-      const addonZones = await SubscriptionZone.find({
-        subscriptionId: currentSubscription._id,
-        source: 'addon'
-      }).lean();
-
-      addonZonesToPreserve = addonZones.map(z => z.zoneId);
-
-      // Mark previous subscription as exhausted
-      await ActiveSubscription.updateOne(
-        { _id: currentSubscription._id },
-        { $set: { status: 'exhausted', autoRenew: false } }
-      );
     }
   }
 
-  // Calculate new maxApplications with stacking
-  let newMaxApplications = service.maxApplications;
-  if (newMaxApplications !== null && remainingApplications > 0) {
-    newMaxApplications = service.maxApplications + remainingApplications;
+  if (!created) {
+    remainingApplications = subscription.stackedApplications || 0;
+    currentSubscription = subscription.previousSubscriptionId
+      ? await ActiveSubscription.findById(subscription.previousSubscriptionId)
+      : null;
   }
-
-  // Create new subscription with stacked quota
-  const subscription = await ActiveSubscription.create({
-    studentId: student._id,
-    serviceId: service._id,
-    startDate: now,
-    endDate: null, // Quota-based, not time-based
-    status: 'active',
-    autoRenew: false,
-    applicationsUsed: 0,
-    stackedApplications: remainingApplications
-  });
 
   let paymentRecord = null;
 
-  if (createPaymentRecord) {
+  if (created && createPaymentRecord) {
     paymentRecord = await PaymentRecord.create({
       studentId: student._id,
       serviceId: service._id,
@@ -286,15 +357,27 @@ const createOrUpgradeSubscriptionForStudent = async ({
     });
   }
 
-  await Student.updateOne(
-    { _id: student._id },
-    {
-      $set: {
-        currentSubscriptionId: subscription._id,
-        subscriptionTier: service.tier === 'free' ? 'free' : 'paid'
+  if (created) {
+    await Student.updateOne(
+      { _id: student._id },
+      {
+        $set: {
+          currentSubscriptionId: subscription._id,
+          subscriptionTier: tier
+        }
       }
-    }
-  );
+    );
+  } else {
+    await resumeStudentPointer(student, subscription, tier);
+  }
+
+  // Mark previous subscription as exhausted
+  if (currentSubscription) {
+    await ActiveSubscription.updateOne(
+      { _id: currentSubscription._id, status: { $in: ['active', 'pending'] } },
+      { $set: { status: 'exhausted', autoRenew: false } }
+    );
+  }
 
   // Populate subscription zones from plan configuration
   const { ensureSubscriptionZonesForPlan } = require('../services/zonePricingService');
@@ -304,27 +387,34 @@ const createOrUpgradeSubscriptionForStudent = async ({
   });
 
   // Preserve addon-purchased zones from previous subscription
-  if (addonZonesToPreserve.length > 0) {
+  if (currentSubscription) {
     const SubscriptionZone = require('../models/SubscriptionZone');
-    const zoneOperations = addonZonesToPreserve.map(zoneId => ({
-      updateOne: {
-        filter: {
-          subscriptionId: subscription._id,
-          zoneId
-        },
-        update: {
-          $setOnInsert: {
-            subscriptionId: subscription._id,
-            zoneId,
-            source: 'addon',
-            createdAt: now
-          }
-        },
-        upsert: true
-      }
-    }));
+    const addonZones = await SubscriptionZone.find({
+      subscriptionId: currentSubscription._id,
+      source: 'addon'
+    }).lean();
 
-    await SubscriptionZone.bulkWrite(zoneOperations, { ordered: false });
+    if (addonZones.length > 0) {
+      const zoneOperations = addonZones.map(({ zoneId }) => ({
+        updateOne: {
+          filter: {
+            subscriptionId: subscription._id,
+            zoneId
+          },
+          update: {
+            $setOnInsert: {
+              subscriptionId: subscription._id,
+              zoneId,
+              source: 'addon',
+              createdAt: now
+            }
+          },
+          upsert: true
+        }
+      }));
+
+      await SubscriptionZone.bulkWrite(zoneOperations, { ordered: false });
+    }
   }
 
   // Also preserve addon records from previous subscription
@@ -358,6 +448,7 @@ const createOrUpgradeSubscriptionForStudent = async ({
                 subscriptionId: subscription._id,
                 addonId: addon.addonId,
                 paymentRecordId: addon.paymentRecordId,
+                paymentRecordIds: addon.paymentRecordIds || [],
                 quantity: addon.quantity,
                 createdAt: now
               }
