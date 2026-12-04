@@ -17,7 +17,8 @@
  *   3. Finalize: the record becomes 'completed'. If any grant fails it goes back to
  *      'pending' with fulfilmentError so it is visible and can be recovered.
  *
- * Capture mode is UNVERIFIED for the live account. See ACCEPTED_PAYMENT_STATUS.
+ * Only a captured payment is ever fulfilled. The live account's capture mode is a deployment
+ * verification item. See ACCEPTED_PAYMENT_STATUS.
  */
 
 const PaymentRecord = require('../models/PaymentRecord');
@@ -45,13 +46,14 @@ const OUTCOME = Object.freeze({
 // be claimed again. Safe because every grant below is independently idempotent.
 const STALE_PROCESSING_MS = 5 * 60 * 1000;
 
-// Payment statuses accepted per source. CAPTURE MODE IS UNVERIFIED: checkout verification
-// also accepts 'authorized' because the checkout signature is what it relied on before and
-// an account on manual capture would otherwise never fulfil. Webhook, order-guard and
-// reconciliation fulfil only a captured payment. If the live account is confirmed to
-// capture automatically, 'authorized' can be removed from the checkout list.
+// Payment statuses accepted per source. Every source requires a CAPTURED payment: access is
+// never granted on an authorized (or failed, created, refunded) payment. An authorized
+// payment is reported as still processing and is fulfilled later by the webhook or
+// reconciliation once it is captured. DEPLOYMENT CHECK: the LIVE account's capture mode is
+// unverified. If it is manual capture, payments stay authorized and nothing is fulfilled
+// until they are captured, so confirm automatic capture in the Razorpay dashboard first.
 const ACCEPTED_PAYMENT_STATUS = Object.freeze({
-  checkout: ['captured', 'authorized'],
+  checkout: ['captured'],
   webhook: ['captured'],
   order_guard: ['captured'],
   reconciliation: ['captured']
