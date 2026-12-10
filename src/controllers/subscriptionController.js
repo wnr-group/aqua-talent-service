@@ -1,5 +1,3 @@
-const mongoose = require('mongoose');
-
 const Student = require('../models/Student');
 const Application = require('../models/Application');
 const AvailableService = require('../models/AvailableService');
@@ -9,46 +7,6 @@ const { checkSubscriptionStatus, getApplicationLimit } = require('../services/su
 const { getSubscriptionUsage } = require('../services/applicationService');
 
 const generateTransactionId = () => `txn_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-const DEFAULT_PRO_PLAN_NAME = process.env.PRO_PLAN_NAME?.trim() || 'Pro Plan';
-const escapeRegex = (value = '') => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-const findDefaultProPlan = async (planKey = 'pro') => {
-  const normalizedKey = String(planKey || '').trim().toLowerCase();
-
-  if (normalizedKey && normalizedKey !== 'pro') {
-    const directRegex = new RegExp(`^${escapeRegex(planKey)}$`, 'i');
-    const directMatch = await AvailableService.findOne({
-      isActive: true,
-      name: { $regex: directRegex }
-    }).sort({ createdAt: 1 });
-
-    if (directMatch) {
-      return directMatch;
-    }
-  }
-
-  const strictRegex = new RegExp(`^${escapeRegex(DEFAULT_PRO_PLAN_NAME)}$`, 'i');
-
-  const strictMatch = await AvailableService.findOne({
-    isActive: true,
-    name: { $regex: strictRegex }
-  }).sort({ createdAt: 1 });
-
-  if (strictMatch) {
-    return strictMatch;
-  }
-
-  const fuzzyMatch = await AvailableService.findOne({
-    isActive: true,
-    name: { $regex: /pro/i }
-  }).sort({ price: -1 });
-
-  if (fuzzyMatch) {
-    return fuzzyMatch;
-  }
-
-  return AvailableService.findOne({ isActive: true }).sort({ price: -1, createdAt: 1 });
-};
 
 exports.getAvailableServices = async (req, res) => {
   try {
@@ -159,6 +117,79 @@ exports.getCurrentSubscription = async (req, res) => {
   }
 };
 
+const SAME_PLAN_ACTIVE_MESSAGE = 'You already have an active subscription to this plan with remaining applications. Please use your current quota or upgrade to a different plan.';
+
+const createSamePlanError = () => {
+  const error = new Error(SAME_PLAN_ACTIVE_MESSAGE);
+  error.statusCode = 400;
+  error.code = 'SAME_PLAN_ACTIVE';
+  return error;
+};
+
+const createUpgradeInProgressError = () => {
+  const error = new Error('Another subscription change for this account is still being completed. Please try again shortly.');
+  error.statusCode = 409;
+  error.code = 'UPGRADE_IN_PROGRESS';
+  return error;
+};
+
+const loadCurrentSubscription = (student) => ActiveSubscription.findOne({
+  _id: student.currentSubscriptionId,
+  studentId: student._id,
+  status: { $in: ['active', 'pending'] }
+}).populate('serviceId', 'maxApplications');
+
+// The same-plan rule: a student whose current subscription is this plan and who still has
+// applications left (or is unlimited) cannot buy it again. This is the single place the
+// rule lives; order creation and subscription creation both use it.
+const isSamePlanBlocked = (currentSubscription, service) => {
+  if (currentSubscription.serviceId._id.toString() !== service._id.toString()) {
+    return false;
+  }
+
+  const currentMax = currentSubscription.serviceId.maxApplications;
+  const used = currentSubscription.applicationsUsed || 0;
+  const remaining = currentMax === null ? Infinity : currentMax - used;
+
+  return remaining > 0 || currentMax === null;
+};
+
+// Returns the SAME_PLAN_ACTIVE error when buying this plan is not allowed right now, else
+// null. Payment order creation uses it to reject the purchase before the student pays.
+const getSamePlanConflict = async (student, service) => {
+  if (!student?.currentSubscriptionId) {
+    return null;
+  }
+
+  const currentSubscription = await loadCurrentSubscription(student);
+
+  return currentSubscription && isSamePlanBlocked(currentSubscription, service)
+    ? createSamePlanError()
+    : null;
+};
+
+exports.getSamePlanConflict = getSamePlanConflict;
+
+// Resuming an interrupted upgrade: only point the student at this subscription if they have
+// not already moved on to a newer one in the meantime.
+const resumeStudentPointer = async (student, subscription, tier) => {
+  const fresh = await Student.findById(student._id).select('currentSubscriptionId');
+  const pointerId = fresh && fresh.currentSubscriptionId;
+
+  if (pointerId && String(pointerId) !== String(subscription._id)) {
+    const pointed = await ActiveSubscription.findById(pointerId).select('createdAt');
+
+    if (pointed && pointed.createdAt > subscription.createdAt) {
+      return;
+    }
+  }
+
+  await Student.updateOne(
+    { _id: student._id },
+    { $set: { currentSubscriptionId: subscription._id, subscriptionTier: tier } }
+  );
+};
+
 const createOrUpgradeSubscriptionForStudent = async ({
   student,
   service,
@@ -166,7 +197,10 @@ const createOrUpgradeSubscriptionForStudent = async ({
   currency = 'USD',
   gatewayResponse = null,
   createPaymentRecord = true,
-  paymentAmount = null
+  paymentAmount = null,
+  // Set by payment fulfilment. Makes this function safe to retry for the same payment:
+  // one payment creates at most one subscription, and an interrupted attempt is resumed.
+  paymentRecordId = null
 }) => {
   if (!student) {
     const error = new Error('Student not found');
@@ -187,87 +221,104 @@ const createOrUpgradeSubscriptionForStudent = async ({
   }
 
   const now = new Date();
+  const tier = service.tier === 'free' ? 'free' : 'paid';
   let remainingApplications = 0;
-  let addonZonesToPreserve = [];
   let currentSubscription = null;
+  let subscription = null;
+  let created = false;
 
-  // Check current subscription if exists
-  if (student.currentSubscriptionId) {
-    currentSubscription = await ActiveSubscription.findOne({
-      _id: student.currentSubscriptionId,
-      studentId: student._id,
-      status: { $in: ['active', 'pending'] }
-    }).populate('serviceId', 'maxApplications');
+  // An earlier attempt for this payment may already have created the subscription (for
+  // example the process stopped before the remaining steps finished).
+  if (paymentRecordId) {
+    subscription = await ActiveSubscription.findOne({ paymentRecordId });
+  }
 
-    if (currentSubscription) {
-      // Block same plan purchase
-      if (currentSubscription.serviceId._id.toString() === service._id.toString()) {
+  if (!subscription) {
+    // Check current subscription if exists
+    if (student.currentSubscriptionId) {
+      currentSubscription = await loadCurrentSubscription(student);
+
+      if (currentSubscription) {
+        // Do not upgrade from a subscription whose own payment is still being fulfilled: it
+        // may not have received its zones and add-ons yet, so they would be lost on carry-over.
+        // The retry runs once that fulfilment has completed.
+        if (currentSubscription.paymentRecordId) {
+          const currentPayment = await PaymentRecord.findById(currentSubscription.paymentRecordId).select('status');
+
+          if (currentPayment && currentPayment.status !== 'completed') {
+            throw createUpgradeInProgressError();
+          }
+        }
+
+        // Block same plan purchase
+        if (isSamePlanBlocked(currentSubscription, service)) {
+          throw createSamePlanError();
+        }
+
+        // Calculate remaining applications to stack
         const currentMax = currentSubscription.serviceId.maxApplications;
         const used = currentSubscription.applicationsUsed || 0;
-        const remaining = currentMax === null ? Infinity : currentMax - used;
 
-        if (remaining > 0 || currentMax === null) {
-          const error = new Error('You already have an active subscription to this plan with remaining applications. Please use your current quota or upgrade to a different plan.');
-          error.statusCode = 400;
-          error.code = 'SAME_PLAN_ACTIVE';
-          throw error;
+        if (currentMax !== null) {
+          // Include unused addon credits in the carry-over so they are not lost on upgrade.
+          // Previously this used only currentMax (base limit), causing addon credits to be
+          // silently discarded when the student upgraded or renewed their plan.
+          const { getAdditionalJobCredits } = require('../services/zonePricingService');
+          const addonCredits = await getAdditionalJobCredits(currentSubscription._id);
+          const oldStackedApps = currentSubscription.stackedApplications || 0;
+          const effectiveMax = currentMax + oldStackedApps + addonCredits;
+          remainingApplications = Math.max(0, effectiveMax - used);
         }
+        // If currentMax is null (unlimited), we don't carry over anything special
+      }
+    }
+
+    // Create the new subscription FIRST, with the stacked quota, the payment it belongs to
+    // and the subscription it replaces. Everything after this is idempotent and is resumed
+    // from these fields if the process stops part-way, so a student is never left with
+    // neither the old nor the new subscription.
+    try {
+      subscription = await ActiveSubscription.create({
+        studentId: student._id,
+        serviceId: service._id,
+        startDate: now,
+        endDate: null, // Quota-based, not time-based
+        status: 'active',
+        autoRenew: false,
+        applicationsUsed: 0,
+        stackedApplications: remainingApplications,
+        paymentRecordId,
+        previousSubscriptionId: currentSubscription ? currentSubscription._id : null
+      });
+      created = true;
+    } catch (error) {
+      if (error.code !== 11000) {
+        throw error;
       }
 
-      // Calculate remaining applications to stack
-      const currentMax = currentSubscription.serviceId.maxApplications;
-      const used = currentSubscription.applicationsUsed || 0;
+      // A duplicate key means one of two things. Either another attempt for the SAME payment
+      // created the subscription first (resume it), or a DIFFERENT payment is already
+      // replacing the same previous subscription (unique previousSubscriptionId). In that
+      // case nothing was written here: report a retryable conflict and the retry upgrades
+      // from the subscription the other payment created.
+      subscription = paymentRecordId ? await ActiveSubscription.findOne({ paymentRecordId }) : null;
 
-      if (currentMax !== null) {
-        // Include unused addon credits in the carry-over so they are not lost on upgrade.
-        // Previously this used only currentMax (base limit), causing addon credits to be
-        // silently discarded when the student upgraded or renewed their plan.
-        const { getAdditionalJobCredits } = require('../services/zonePricingService');
-        const addonCredits = await getAdditionalJobCredits(currentSubscription._id);
-        const oldStackedApps = currentSubscription.stackedApplications || 0;
-        const effectiveMax = currentMax + oldStackedApps + addonCredits;
-        remainingApplications = Math.max(0, effectiveMax - used);
+      if (!subscription) {
+        throw createUpgradeInProgressError();
       }
-      // If currentMax is null (unlimited), we don't carry over anything special
-
-      // Get addon-purchased zones to preserve
-      const SubscriptionZone = require('../models/SubscriptionZone');
-      const addonZones = await SubscriptionZone.find({
-        subscriptionId: currentSubscription._id,
-        source: 'addon'
-      }).lean();
-
-      addonZonesToPreserve = addonZones.map(z => z.zoneId);
-
-      // Mark previous subscription as exhausted
-      await ActiveSubscription.updateOne(
-        { _id: currentSubscription._id },
-        { $set: { status: 'exhausted', autoRenew: false } }
-      );
     }
   }
 
-  // Calculate new maxApplications with stacking
-  let newMaxApplications = service.maxApplications;
-  if (newMaxApplications !== null && remainingApplications > 0) {
-    newMaxApplications = service.maxApplications + remainingApplications;
+  if (!created) {
+    remainingApplications = subscription.stackedApplications || 0;
+    currentSubscription = subscription.previousSubscriptionId
+      ? await ActiveSubscription.findById(subscription.previousSubscriptionId)
+      : null;
   }
-
-  // Create new subscription with stacked quota
-  const subscription = await ActiveSubscription.create({
-    studentId: student._id,
-    serviceId: service._id,
-    startDate: now,
-    endDate: null, // Quota-based, not time-based
-    status: 'active',
-    autoRenew: false,
-    applicationsUsed: 0,
-    stackedApplications: remainingApplications
-  });
 
   let paymentRecord = null;
 
-  if (createPaymentRecord) {
+  if (created && createPaymentRecord) {
     paymentRecord = await PaymentRecord.create({
       studentId: student._id,
       serviceId: service._id,
@@ -286,15 +337,27 @@ const createOrUpgradeSubscriptionForStudent = async ({
     });
   }
 
-  await Student.updateOne(
-    { _id: student._id },
-    {
-      $set: {
-        currentSubscriptionId: subscription._id,
-        subscriptionTier: service.tier === 'free' ? 'free' : 'paid'
+  if (created) {
+    await Student.updateOne(
+      { _id: student._id },
+      {
+        $set: {
+          currentSubscriptionId: subscription._id,
+          subscriptionTier: tier
+        }
       }
-    }
-  );
+    );
+  } else {
+    await resumeStudentPointer(student, subscription, tier);
+  }
+
+  // Mark previous subscription as exhausted
+  if (currentSubscription) {
+    await ActiveSubscription.updateOne(
+      { _id: currentSubscription._id, status: { $in: ['active', 'pending'] } },
+      { $set: { status: 'exhausted', autoRenew: false } }
+    );
+  }
 
   // Populate subscription zones from plan configuration
   const { ensureSubscriptionZonesForPlan } = require('../services/zonePricingService');
@@ -304,27 +367,34 @@ const createOrUpgradeSubscriptionForStudent = async ({
   });
 
   // Preserve addon-purchased zones from previous subscription
-  if (addonZonesToPreserve.length > 0) {
+  if (currentSubscription) {
     const SubscriptionZone = require('../models/SubscriptionZone');
-    const zoneOperations = addonZonesToPreserve.map(zoneId => ({
-      updateOne: {
-        filter: {
-          subscriptionId: subscription._id,
-          zoneId
-        },
-        update: {
-          $setOnInsert: {
-            subscriptionId: subscription._id,
-            zoneId,
-            source: 'addon',
-            createdAt: now
-          }
-        },
-        upsert: true
-      }
-    }));
+    const addonZones = await SubscriptionZone.find({
+      subscriptionId: currentSubscription._id,
+      source: 'addon'
+    }).lean();
 
-    await SubscriptionZone.bulkWrite(zoneOperations, { ordered: false });
+    if (addonZones.length > 0) {
+      const zoneOperations = addonZones.map(({ zoneId }) => ({
+        updateOne: {
+          filter: {
+            subscriptionId: subscription._id,
+            zoneId
+          },
+          update: {
+            $setOnInsert: {
+              subscriptionId: subscription._id,
+              zoneId,
+              source: 'addon',
+              createdAt: now
+            }
+          },
+          upsert: true
+        }
+      }));
+
+      await SubscriptionZone.bulkWrite(zoneOperations, { ordered: false });
+    }
   }
 
   // Also preserve addon records from previous subscription
@@ -358,6 +428,7 @@ const createOrUpgradeSubscriptionForStudent = async ({
                 subscriptionId: subscription._id,
                 addonId: addon.addonId,
                 paymentRecordId: addon.paymentRecordId,
+                paymentRecordIds: addon.paymentRecordIds || [],
                 quantity: addon.quantity,
                 createdAt: now
               }
@@ -383,65 +454,6 @@ const createOrUpgradeSubscriptionForStudent = async ({
 
 exports.createOrUpgradeSubscriptionForStudent = createOrUpgradeSubscriptionForStudent;
 
-exports.createOrUpgradeSubscription = async (req, res) => {
-  try {
-    const {
-      serviceId,
-      planKey = 'pro',
-      autoRenew = false,
-      paymentMethod = 'manual',
-      currency = 'USD',
-      gatewayResponse = null
-    } = req.body;
-
-    if (serviceId && !mongoose.Types.ObjectId.isValid(serviceId)) {
-      return res.status(400).json({ error: 'Invalid service ID format' });
-    }
-
-    const student = await Student.findOne({ userId: req.user.userId });
-
-    if (!student) {
-      return res.status(404).json({ error: 'Student not found' });
-    }
-
-    let service = null;
-
-    if (serviceId) {
-      service = await AvailableService.findOne({ _id: serviceId, isActive: true });
-    } else {
-      service = await findDefaultProPlan(planKey);
-    }
-
-    if (!service) {
-      return res.status(404).json({ error: 'Subscription service not found. Please configure the Pro plan or provide a valid serviceId.' });
-    }
-
-    const result = await createOrUpgradeSubscriptionForStudent({
-      student,
-      service,
-      autoRenew,
-      paymentMethod,
-      currency,
-      gatewayResponse,
-      createPaymentRecord: true,
-      paymentAmount: service.price
-    });
-
-    res.status(201).json({
-      subscription: result.subscription,
-      payment: result.payment
-    });
-  } catch (error) {
-    console.error(error);
-
-    if (error.statusCode) {
-      return res.status(error.statusCode).json({ error: error.message });
-    }
-
-    res.status(500).json({ error: 'Server error' });
-  }
-};
-
 exports.getPaymentHistory = async (req, res) => {
   try {
     const student = await Student.findOne({ userId: req.user.userId });
@@ -461,170 +473,6 @@ exports.getPaymentHistory = async (req, res) => {
       .sort({ paymentDate: -1 });
 
     res.json({ payments });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ error: 'Server error' });
-  }
-};
-
-exports.updateSubscription = async (req, res) => {
-  try {
-    const { autoRenew, extendByDays, status } = req.body;
-
-    const student = await Student.findOne({ userId: req.user.userId });
-
-    if (!student) {
-      return res.status(404).json({ error: 'Student not found' });
-    }
-
-    if (!student.currentSubscriptionId) {
-      return res.status(404).json({ error: 'No active subscription found for student' });
-    }
-
-    const subscription = await ActiveSubscription.findOne({
-      _id: student.currentSubscriptionId,
-      studentId: student._id
-    }).populate('serviceId', 'name description maxApplications price features');
-
-    if (!subscription) {
-      await Student.updateOne(
-        { _id: student._id },
-        { $set: { currentSubscriptionId: null, subscriptionTier: 'free' } }
-      );
-
-      return res.status(404).json({ error: 'Subscription not found' });
-    }
-
-    const updateFields = {};
-
-    if (typeof autoRenew !== 'undefined') {
-      updateFields.autoRenew = Boolean(autoRenew);
-    }
-
-    if (typeof status !== 'undefined') {
-      const normalizedStatus = String(status).toLowerCase();
-
-      if (!['active', 'cancelled', 'pending'].includes(normalizedStatus)) {
-        return res.status(400).json({ error: 'status must be active, pending, or cancelled' });
-      }
-
-      updateFields.status = normalizedStatus;
-    }
-
-    let createdPayment = null;
-
-    if (typeof extendByDays !== 'undefined') {
-      const extensionDays = parseInt(extendByDays, 10);
-
-      if (Number.isNaN(extensionDays) || extensionDays < 1 || extensionDays > 365) {
-        return res.status(400).json({ error: 'extendByDays must be between 1 and 365' });
-      }
-
-      const now = new Date();
-      const baseline = subscription.endDate > now ? new Date(subscription.endDate) : now;
-      baseline.setDate(baseline.getDate() + extensionDays);
-
-      updateFields.endDate = baseline;
-      updateFields.status = 'active';
-
-      createdPayment = await PaymentRecord.create({
-        studentId: student._id,
-        subscriptionId: subscription._id,
-        amount: subscription.serviceId?.price || 0,
-        currency: 'USD',
-        paymentDate: now,
-        status: 'completed',
-        transactionId: generateTransactionId(),
-        paymentMethod: 'renewal',
-        gatewayResponse: {
-          type: 'renewal',
-          extendByDays: extensionDays
-        }
-      });
-    }
-
-    if (Object.keys(updateFields).length === 0) {
-      return res.status(400).json({ error: 'No valid fields provided for update' });
-    }
-
-    const updatedSubscription = await ActiveSubscription.findByIdAndUpdate(
-      subscription._id,
-      { $set: updateFields },
-      { returnDocument: 'after' }
-    ).populate('serviceId', 'name description maxApplications price features');
-
-    if (updatedSubscription.status === 'cancelled') {
-      await Student.updateOne(
-        { _id: student._id },
-        {
-          $set: {
-            currentSubscriptionId: null,
-            subscriptionTier: 'free'
-          }
-        }
-      );
-    }
-
-    res.json({
-      subscription: updatedSubscription,
-      payment: createdPayment
-    });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ error: 'Server error' });
-  }
-};
-
-exports.cancelSubscription = async (req, res) => {
-  try {
-    const student = await Student.findOne({ userId: req.user.userId });
-
-    if (!student) {
-      return res.status(404).json({ error: 'Student not found' });
-    }
-
-    if (!student.currentSubscriptionId) {
-      return res.status(404).json({ error: 'No active subscription found for student' });
-    }
-
-    const subscription = await ActiveSubscription.findOneAndUpdate(
-      {
-        _id: student.currentSubscriptionId,
-        studentId: student._id,
-        status: { $in: ['active', 'pending'] }
-      },
-      {
-        $set: {
-          status: 'cancelled',
-          autoRenew: false
-        }
-      },
-      { returnDocument: 'after' }
-    ).populate('serviceId', 'name description maxApplications price features');
-
-    if (!subscription) {
-      await Student.updateOne(
-        { _id: student._id },
-        { $set: { currentSubscriptionId: null, subscriptionTier: 'free' } }
-      );
-
-      return res.status(404).json({ error: 'Subscription not found or already inactive' });
-    }
-
-    await Student.updateOne(
-      { _id: student._id },
-      {
-        $set: {
-          currentSubscriptionId: null,
-          subscriptionTier: 'free'
-        }
-      }
-    );
-
-    res.json({
-      message: 'Subscription cancelled successfully',
-      subscription
-    });
   } catch (error) {
     console.error(error);
     res.status(500).json({ error: 'Server error' });
