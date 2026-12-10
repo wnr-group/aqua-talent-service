@@ -560,7 +560,16 @@ exports.getJob = async (req, res) => {
           }
         } catch (zoneError) {
           console.error('Zone access check failed:', zoneError);
-          // Graceful degradation: if zone check fails, allow access
+
+          // getJob fail-closed fix (separate from the applyToJob fix): if zone access could not be
+          // verified, return no job data at all. When access was already refused (isZoneLocked)
+          // and only the unlock options failed to load, the response stays locked and hidden.
+          if (!isZoneLocked) {
+            return res.status(503).json({
+              error: 'We could not verify access to this job right now. Please try again shortly.',
+              code: 'ZONE_CHECK_UNAVAILABLE'
+            });
+          }
         }
       }
     }
@@ -713,8 +722,14 @@ exports.applyToJob = async (req, res) => {
         });
       }
     } catch (zoneError) {
-      console.error('Zone access check failed in applyToJob:', zoneError);
-      // If zone check fails, allow the application to proceed (graceful degradation)
+      // Fail closed: access that cannot be verified is not granted. Nothing has been created or
+      // counted yet, so the student can simply retry. The client gets no internal detail.
+      console.error('Zone access check failed in applyToJob:', { studentId: String(student._id), jobId }, zoneError);
+
+      return res.status(503).json({
+        error: 'We could not verify access to this job right now. Please try again shortly.',
+        code: 'ZONE_CHECK_UNAVAILABLE'
+      });
     }
 
     const existingApp = await Application.findOne({

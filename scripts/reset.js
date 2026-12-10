@@ -3,6 +3,7 @@ require('dotenv').config();
 
 const bcrypt = require('bcrypt');
 const connectDB = require('../src/db');
+const { assertResetAllowed } = require('./resetGuard');
 
 const User                = require('../src/models/User');
 const Company             = require('../src/models/Company');
@@ -149,6 +150,10 @@ const ADDONS = [
 
 const reset = async () => {
   try {
+    // Refuse before any connection is made unless the target is a confirmed local database.
+    const target = assertResetAllowed(process.env, process.argv.slice(2));
+    console.log(`Reset confirmed for local database "${target.dbName}".`);
+
     await connectDB();
 
     // ── 1. Wipe all collections ──────────────────────────────────────────────

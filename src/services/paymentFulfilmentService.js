@@ -30,6 +30,7 @@ const SubscriptionZone = require('../models/SubscriptionZone');
 const PayPerJobPurchase = require('../models/PayPerJobPurchase');
 const { createOrUpgradeSubscriptionForStudent } = require('../controllers/subscriptionController');
 const { getRazorpayInstance } = require('./razorpayService');
+const { withTimeout } = require('../utils/withTimeout');
 
 const OUTCOME = Object.freeze({
   FULFILLED: 'fulfilled',
@@ -399,9 +400,16 @@ const handleFailure = async (record, error, source) => {
   const held = conflictHandler ? conflictHandler(error) : null;
   const message = held ? `${held.reason}: ${error.message}` : String(error && error.message ? error.message : error);
 
-  // Back to pending, never completed: the payment record stays visible and recoverable.
+  // Back to pending, never completed: the payment record stays visible and recoverable. Only THIS caller's
+  // own claim is released: the claim is identified by the time it was taken. If this caller was too slow and
+  // another caller took the record over (after the stale-claim window), that caller's live claim must not be
+  // reset by this caller's late failure.
   await PaymentRecord.updateOne(
-    { _id: record._id, status: 'processing' },
+    {
+      _id: record._id,
+      status: 'processing',
+      ...(record.processingStartedAt ? { processingStartedAt: record.processingStartedAt } : {})
+    },
     { $set: { status: 'pending', processingStartedAt: null, fulfilmentError: message.slice(0, 500) } }
   );
 
@@ -535,7 +543,7 @@ const fulfilPaymentRecord = async (recordId, { source, payment } = {}) => {
  * it. Used by the reconciliation script and by order creation for a paid, unfulfilled order.
  * Never creates records.
  */
-const fulfilFromGateway = async (recordId, { source = 'reconciliation', dryRun = false } = {}) => {
+const fulfilFromGateway = async (recordId, { source = 'reconciliation', dryRun = false, gatewayTimeoutMs = null } = {}) => {
   const record = await PaymentRecord.findById(recordId);
 
   if (!record) {
@@ -551,7 +559,14 @@ const fulfilFromGateway = async (recordId, { source = 'reconciliation', dryRun =
   }
 
   const razorpay = getRazorpayInstance();
-  const result = await razorpay.orders.fetchPayments(record.razorpayOrderId);
+
+  // Only the gateway READ is bounded, and only when the caller asks (order creation does, while it holds
+  // the order lock). On timeout this throws ORDER_CALL_TIMEOUT BEFORE any claim or grant, so nothing is
+  // half-done; the caller must treat it as "payment status unknown", never as "not paid".
+  const lookup = razorpay.orders.fetchPayments(record.razorpayOrderId);
+  const result = gatewayTimeoutMs
+    ? await withTimeout(lookup, gatewayTimeoutMs, 'Razorpay payment lookup')
+    : await lookup;
   const captured = ((result && result.items) || []).find((item) => item.status === 'captured');
 
   if (!captured) {

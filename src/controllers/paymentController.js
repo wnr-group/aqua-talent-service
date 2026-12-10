@@ -18,6 +18,7 @@ const {
   fulfilPaymentRecord,
   fulfilFromGateway
 } = require('../services/paymentFulfilmentService');
+const orderLock = require('../services/orderLockService');
 
 const SUPPORTED_CHECKOUT_CURRENCIES = new Set(['INR', 'USD']);
 const COUNTRY_HEADER_KEYS = ['cf-ipcountry', 'x-vercel-ip-country', 'x-country-code'];
@@ -109,6 +110,34 @@ const isRazorpayConfigurationError = (error) => (
 // fulfilment never depends on the browser completing the verify call.
 // ---------------------------------------------------------------------------------------
 
+// A new payment record must carry a currency this system can sell in (INR or USD), and it must be the
+// currency the gateway order was actually created in. Anything else would produce a record that can
+// never match its payment, or that fulfils a purchase in a currency nobody priced. Throws before
+// anything is written.
+class PaymentRecordCurrencyError extends Error {
+  constructor(code, message) {
+    super(message);
+    this.name = 'PaymentRecordCurrencyError';
+    this.code = code;
+  }
+}
+
+const assertRecordCurrency = (currency, order) => {
+  const normalized = normalizeCurrency(currency, '');
+
+  if (!normalized) {
+    throw new PaymentRecordCurrencyError('UNSUPPORTED_CURRENCY', 'Unsupported payment currency');
+  }
+
+  const gatewayCurrency = order && order.currency ? String(order.currency).trim().toUpperCase() : null;
+
+  if (gatewayCurrency && gatewayCurrency !== normalized) {
+    throw new PaymentRecordCurrencyError('CURRENCY_MISMATCH', 'Payment record currency does not match the gateway order currency');
+  }
+
+  return normalized;
+};
+
 const createPendingPaymentRecord = ({
   studentId,
   purchaseType,
@@ -117,12 +146,14 @@ const createPendingPaymentRecord = ({
   order,
   serviceId = null,
   metadata = null
-}) => PaymentRecord.create({
+}) => Promise.resolve().then(() => PaymentRecord.create({
   studentId,
   serviceId,
   subscriptionId: null,
   amount,
-  currency,
+  // Evaluated inside the promise chain on purpose: a currency error must reach the .catch below (and be logged
+  // with the order id) just like a failed write, not escape as a synchronous throw before the chain exists.
+  currency: assertRecordCurrency(currency, order),
   paymentDate: new Date(),
   status: 'pending',
   razorpayOrderId: order.id,
@@ -137,14 +168,16 @@ const createPendingPaymentRecord = ({
     amount: order.amount,
     currency: order.currency
   }
-}).catch((error) => {
-  // The gateway order exists but its record was not saved. The student is not given the order
-  // id (the request fails), and if it is ever paid, verify or the webhook rebuilds the record
-  // from the order notes (ensureRecordForOrder). Log it so it can be traced.
+})).catch((error) => {
+  // The gateway order exists but its record was not saved (or was refused: unsupported or mismatching
+  // currency). The student is not given the order id (the request fails), and if it is ever paid, verify or
+  // the webhook rebuilds the record from the order notes (ensureRecordForOrder), which itself refuses an
+  // unsupported currency. Log it so the orphan order can be traced.
   console.error(JSON.stringify({
     event: 'payment_record_write_failed',
     orderId: order.id,
     type: purchaseType,
+    ...(error && error.name === 'PaymentRecordCurrencyError' ? { reason: error.code } : {}),
     error: String(error && error.message).slice(0, 200)
   }));
   throw error;
@@ -242,6 +275,19 @@ const ensureRecordForOrder = async ({ orderId, student = null }) => {
     } else {
       return null;
     }
+  }
+
+  // This system only sells in INR and USD, so an order in any other currency cannot be one of ours. It is
+  // not rebuilt into a record (nothing is fulfilled for it); it is logged so it can be looked at, and
+  // treated like an unknown order so the webhook does not retry it forever.
+  if (!normalizeCurrency(seed.currency, '')) {
+    console.error(JSON.stringify({
+      event: 'payment_record_rebuild_rejected',
+      reason: 'UNSUPPORTED_CURRENCY',
+      orderId,
+      currency: String(seed.currency || '').slice(0, 8)
+    }));
+    return null;
   }
 
   try {
@@ -394,14 +440,31 @@ exports.getGeoLocation = async (req, res) => {
 exports.createOrder = async (req, res) => {
   try {
     const amount = Number(req.body?.amount);
-    const { keyId } = getRazorpayCredentials();
 
     if (!req.body?.serviceId && isValidAmount(amount)) {
+      if (String(process.env.ENABLE_LEGACY_AMOUNT_ORDERS || '').toLowerCase() !== 'true') {
+        return res.status(400).json({
+          error: 'Valid serviceId is required. Amount-only orders are deprecated and disabled.',
+          code: 'LEGACY_AMOUNT_ORDER_DISABLED'
+        });
+      }
+
+      const { keyId } = getRazorpayCredentials();
       const razorpay = getRazorpayInstance();
       const order = await razorpay.orders.create({
         amount,
         currency: 'INR'
       });
+
+      console.warn(JSON.stringify({
+        event: 'legacy_amount_order_used',
+        userId: String(req.user.userId),
+        amount,
+        orderId: order.id
+      }));
+
+      res.setHeader('Deprecation', 'true');
+      res.setHeader('Sunset', 'Sat, 01 Aug 2026 00:00:00 GMT');
 
       return res.status(201).json({
         success: true,
@@ -420,6 +483,8 @@ exports.createOrder = async (req, res) => {
     if (!currency) {
       return res.status(400).json({ error: 'currency must be INR or USD' });
     }
+
+    const { keyId } = getRazorpayCredentials();
 
     const student = await Student.findOne({ userId: req.user.userId });
 
@@ -453,109 +518,207 @@ exports.createOrder = async (req, res) => {
       return res.status(400).json({ error: 'Service price must be greater than zero' });
     }
 
-    // An earlier order for the same student, service and currency that has not completed.
-    const existingPendingOrder = await PaymentRecord.findOne({
+    // One order at a time per student and plan. Without this, two requests that arrive together both find
+    // no pending record and both create a Razorpay order (two orders for one purchase). The plan is the
+    // purchase identity, passed through the key builder's generic target field. The CURRENCY is deliberately
+    // NOT part of the key: a student switching between INR and USD must not end up with two payable orders
+    // for the same plan, so a pending order in the other currency is invalidated below and replaced.
+    const purchaseKey = orderLock.buildPurchaseKey({
       studentId: student._id,
-      serviceId: service._id,
-      currency,
-      status: { $in: ['pending', 'processing'] }
-    }).sort({ createdAt: -1 });
+      purchaseType: 'subscription',
+      addonId: String(service._id)
+    });
 
-    if (existingPendingOrder) {
-      let existingOrder = null;
+    const outcome = await orderLock.withOrderLock(purchaseKey, { studentId: student._id, purchaseType: 'subscription' }, async (lock) => {
+      // An earlier order for the same student and plan, in any currency, that has not completed.
+      const existingPendingOrder = await PaymentRecord.findOne({
+        studentId: student._id,
+        serviceId: service._id,
+        status: { $in: ['pending', 'processing'] }
+      }).sort({ createdAt: -1 });
 
-      try {
-        existingOrder = await getRazorpayInstance().orders.fetch(existingPendingOrder.razorpayOrderId);
-      } catch (fetchError) {
-        // Only treat the order as gone when Razorpay says it does not exist. A network or
-        // gateway error must not start a second order for a payment that may have succeeded.
-        if (fetchError.statusCode !== 400 && fetchError.statusCode !== 404) {
-          console.error('Could not check previous order:', fetchError.message);
-          return res.status(503).json({ error: 'Could not check your previous order. Please try again.' });
+      if (existingPendingOrder) {
+        let existingOrder = null;
+
+        try {
+          // Bounded like the order creation below: a gateway that never answers must not keep the lock
+          // (and the student's request) open until the lock expires.
+          existingOrder = await orderLock.withTimeout(
+            getRazorpayInstance().orders.fetch(existingPendingOrder.razorpayOrderId),
+            orderLock.timings.razorpayWaitMs,
+            'Razorpay order lookup'
+          );
+        } catch (fetchError) {
+          if (fetchError.code === 'ORDER_CALL_TIMEOUT') {
+            // Nothing is created: without knowing the earlier order's state a new order could be a second one.
+            console.error(JSON.stringify({ event: 'order_lookup_timeout', label: 'subscription createOrder' }));
+            return { status: 503, body: GATEWAY_TIMEOUT_BODY };
+          }
+
+          // Only treat the order as gone when Razorpay says it does not exist. A network or
+          // gateway error must not start a second order for a payment that may have succeeded.
+          if (fetchError.statusCode !== 400 && fetchError.statusCode !== 404) {
+            console.error('Could not check previous order:', fetchError.message);
+            return { status: 503, body: { error: 'Could not check your previous order. Please try again.' } };
+          }
+        }
+
+        // The lookup can take a while. If this request's lock expired meanwhile and another request took
+        // over, that request now owns the purchase: this one must not reuse, invalidate or fulfil anything.
+        if (!(await orderLock.verifyStillOwner(lock))) {
+          console.error(JSON.stringify({
+            event: 'order_lock_lost',
+            stage: 'earlier_order_check',
+            type: 'subscription',
+            studentId: String(student._id)
+          }));
+
+          return { status: 409, body: PAYMENT_IN_PROGRESS_BODY };
+        }
+
+        // 'created' (open) and 'attempted' (a payment was tried on it) are both still payable on the SAME order.
+        // An attempted order is ALWAYS reused, never replaced (even if currency/price changed): a payment may be
+        // in flight on it, and issuing a new order would let the student pay twice for one purchase.
+        if (existingOrder && (existingOrder.status === 'created' || existingOrder.status === 'attempted')) {
+          if (existingOrder.status === 'attempted' || (existingOrder.amount === payableAmount && existingOrder.currency === currency)) {
+            return {
+              status: 200,
+              body: {
+                orderId: existingOrder.id,
+                amount: existingOrder.amount,
+                currency: existingOrder.currency,
+                key: keyId,
+                serviceName: service.name,
+                reused: true
+              }
+            };
+          }
+
+          // The price or the currency changed since that order was created: it is stale. Invalidate it only if
+          // nobody has claimed or completed it in the meantime; otherwise do not create another payable order.
+          const invalidated = await invalidateRecordIfOpen(
+            existingPendingOrder,
+            existingOrder,
+            existingOrder.currency === currency ? 'price_changed' : 'currency_changed'
+          );
+
+          if (!invalidated) {
+            return { status: 409, body: paymentRecordChangedBody('plan') };
+          }
+        } else if (existingOrder && existingOrder.status === 'paid') {
+          // Already paid but never fulfilled. Do not issue a new order or treat this as a
+          // retry of the payment: fulfil the existing payment, or tell the student it is
+          // still being applied.
+          let fulfilment;
+
+          try {
+            fulfilment = await fulfilFromGateway(existingPendingOrder._id, {
+              source: 'order_guard',
+              gatewayTimeoutMs: orderLock.timings.razorpayWaitMs
+            });
+          } catch (lookupError) {
+            if (lookupError && lookupError.code === 'ORDER_CALL_TIMEOUT') {
+              // The earlier order is PAID but the gateway did not answer in time, so its status is unknown:
+              // never offer a new payment; keep the purchase locked on the client.
+              console.error(JSON.stringify({ event: 'payment_lookup_timeout', label: 'subscription createOrder' }));
+              return { status: 409, body: paymentLookupTimeoutBody('plan') };
+            }
+
+            throw lookupError;
+          }
+
+          if (fulfilment.status === OUTCOME.FULFILLED || fulfilment.status === OUTCOME.ALREADY_FULFILLED) {
+            return {
+              status: 409,
+              body: {
+                error: 'Your previous payment for this plan has now been applied to your account.',
+                code: 'PAYMENT_ALREADY_APPLIED'
+              }
+            };
+          }
+
+          return {
+            status: 409,
+            body: {
+              error: fulfilment.status === OUTCOME.HELD && fulfilment.message
+                ? fulfilment.message
+                : 'A previous payment for this plan is still being applied to your account. Please do not pay again.',
+              code: 'PAYMENT_PENDING_FULFILMENT',
+              ...(fulfilment.reason ? { reason: fulfilment.reason } : {})
+            }
+          };
+        } else {
+          // The gateway no longer knows the order (or reports a state with no payable order): invalidate and
+          // re-order, but only if nobody has claimed or completed the record in the meantime.
+          const invalidated = await invalidateRecordIfOpen(existingPendingOrder, existingOrder);
+
+          if (!invalidated) {
+            return { status: 409, body: paymentRecordChangedBody('plan') };
+          }
         }
       }
 
-      if (existingOrder && existingOrder.status === 'created') {
-        if (existingOrder.amount === payableAmount && existingOrder.currency === currency) {
-          return res.status(200).json({
-            orderId: existingOrder.id,
-            amount: existingOrder.amount,
-            currency: existingOrder.currency,
-            key: keyId,
-            serviceName: service.name,
-            reused: true
-          });
-        }
+      // Stop waiting for a slow gateway well before the lock could expire. The call cannot be
+      // aborted, so a late order is an unexposed orphan (never paid through the UI).
+      const order = await orderLock.withTimeout(
+        getRazorpayInstance().orders.create({
+          amount: payableAmount,
+          currency,
+          receipt: buildReceipt(service._id),
+          notes: {
+            serviceId: String(service._id),
+            studentId: String(student._id)
+          }
+        }),
+        orderLock.timings.razorpayWaitMs,
+        'Razorpay order creation'
+      );
 
-        // Price changed since that order was created: it is stale.
-        existingPendingOrder.status = 'failed';
-        existingPendingOrder.gatewayResponse = {
-          ...existingPendingOrder.gatewayResponse,
-          invalidatedAt: new Date().toISOString(),
-          razorpayStatus: existingOrder.status,
-          reason: 'price_changed'
-        };
-        await existingPendingOrder.save();
-      } else if (existingOrder && existingOrder.status === 'paid') {
-        // Already paid but never fulfilled. Do not issue a new order or treat this as a
-        // retry of the payment: fulfil the existing payment, or tell the student it is
-        // still being applied.
-        const outcome = await fulfilFromGateway(existingPendingOrder._id, { source: 'order_guard' });
+      // Commit check: still the owner, with margin left. A request that lost its lock while waiting
+      // for Razorpay must not expose or record its order.
+      if (!(await orderLock.verifyStillOwner(lock))) {
+        console.error(JSON.stringify({
+          event: 'order_lock_lost',
+          orderId: order.id,
+          type: 'subscription',
+          studentId: String(student._id)
+        }));
 
-        if (outcome.status === OUTCOME.FULFILLED || outcome.status === OUTCOME.ALREADY_FULFILLED) {
-          return res.status(409).json({
-            error: 'Your previous payment for this plan has now been applied to your account.',
-            code: 'PAYMENT_ALREADY_APPLIED'
-          });
-        }
-
-        return res.status(409).json({
-          error: outcome.status === OUTCOME.HELD && outcome.message
-            ? outcome.message
-            : 'A previous payment for this plan is still being applied to your account. Please do not pay again.',
-          code: 'PAYMENT_PENDING_FULFILMENT',
-          ...(outcome.reason ? { reason: outcome.reason } : {})
-        });
-      } else {
-        // The order expired or was only attempted without a payment: invalidate and re-order.
-        existingPendingOrder.status = 'failed';
-        existingPendingOrder.gatewayResponse = {
-          ...existingPendingOrder.gatewayResponse,
-          invalidatedAt: new Date().toISOString(),
-          razorpayStatus: existingOrder ? existingOrder.status : 'not_found'
-        };
-        await existingPendingOrder.save();
+        return { status: 409, body: PAYMENT_IN_PROGRESS_BODY };
       }
+
+      await createPendingPaymentRecord({
+        studentId: student._id,
+        serviceId: service._id,
+        purchaseType: 'subscription',
+        amount: selectedPrice,
+        currency,
+        order
+      });
+
+      return {
+        status: 201,
+        body: {
+          orderId: order.id,
+          amount: order.amount,
+          currency: order.currency,
+          key: keyId,
+          serviceName: service.name
+        }
+      };
+    });
+
+    if (!outcome.acquired) {
+      return res.status(409).json(PAYMENT_IN_PROGRESS_BODY);
     }
 
-    const razorpay = getRazorpayInstance();
-    const order = await razorpay.orders.create({
-      amount: payableAmount,
-      currency,
-      receipt: buildReceipt(service._id),
-      notes: {
-        serviceId: String(service._id),
-        studentId: String(student._id)
-      }
-    });
-
-    await createPendingPaymentRecord({
-      studentId: student._id,
-      serviceId: service._id,
-      purchaseType: 'subscription',
-      amount: selectedPrice,
-      currency,
-      order
-    });
-
-    return res.status(201).json({
-      orderId: order.id,
-      amount: order.amount,
-      currency: order.currency,
-      key: keyId,
-      serviceName: service.name
-    });
+    return res.status(outcome.result.status).json(outcome.result.body);
   } catch (error) {
+    if (error && error.code === 'ORDER_CALL_TIMEOUT') {
+      console.error(JSON.stringify({ event: 'order_create_timeout', label: 'subscription createOrder' }));
+      return res.status(503).json(GATEWAY_TIMEOUT_BODY);
+    }
+
     console.error('Razorpay create order error:', error.message);
 
     if (isRazorpayConfigurationError(error)) {
@@ -655,10 +818,13 @@ exports.handleWebhook = async (req, res) => {
       return res.status(200).json({ received: true });
     }
 
-    const outcome = await fulfilPaymentRecord(paymentRecord._id, {
-      source: 'webhook',
-      payment: paymentEntity
-    });
+    // A webhook with no usable payment entity (only an order entity, or a trimmed payload) says nothing about
+    // the payment itself. Judging it as a payment would read as an order mismatch and mark a good record failed,
+    // so in that case the gateway is asked instead; only a captured payment found there is fulfilled.
+    const hasPaymentEntity = Boolean(paymentEntity.id && paymentEntity.order_id);
+    const outcome = hasPaymentEntity
+      ? await fulfilPaymentRecord(paymentRecord._id, { source: 'webhook', payment: paymentEntity })
+      : await fulfilFromGateway(paymentRecord._id, { source: 'webhook' });
 
     // Anything still unfinished that a retry can fix is NOT acknowledged, so Razorpay
     // redelivers. Completed, held-for-review and mismatched payments are acknowledged: a
@@ -674,14 +840,282 @@ exports.handleWebhook = async (req, res) => {
   }
 };
 
+// ---------------------------------------------------------------------------------------
+// Add-on and pay-per-job order creation. Creating the payable order for the same student and
+// purchase is serialised by the order lock, and an earlier unpaid order for that purchase is
+// reused, applied or invalidated before a new payable order is created. (The subscription
+// createOrder uses the same lock, keyed by student, plan and currency, around its own existing
+// reuse and invalidation logic.) See orderLockService for exactly what the lock does
+// and does not guarantee; in particular it does not guarantee that only one Razorpay order is
+// ever created, and exactly-once fulfilment is the fulfilment service's job.
+// ---------------------------------------------------------------------------------------
+
+const PAYMENT_IN_PROGRESS_BODY = {
+  error: 'Another payment attempt for this purchase is already in progress. Please wait a moment and try again.',
+  code: 'PAYMENT_IN_PROGRESS'
+};
+
+// Answer when an earlier order is paid but the gateway did not answer the payment lookup in time. The
+// client already treats PAYMENT_PENDING_FULFILMENT as "keep the purchase locked, do not pay again".
+const paymentLookupTimeoutBody = (what) => ({
+  error: `A previous payment for this ${what} is still being applied to your account. Please do not pay again.`,
+  code: 'PAYMENT_PENDING_FULFILMENT',
+  reason: 'GATEWAY_TIMEOUT'
+});
+
+const GATEWAY_TIMEOUT_BODY = {
+  error: 'The payment service did not respond in time. Please try again.',
+  code: 'PAYMENT_GATEWAY_TIMEOUT'
+};
+
+// Records created before purchase keys existed are matched by recomputing the key from their metadata.
+const recordPurchaseKey = (record) => (
+  (record.metadata && record.metadata.purchaseKey) || orderLock.buildPurchaseKey({
+    studentId: record.studentId,
+    purchaseType: record.purchaseType,
+    addonId: record.metadata && record.metadata.addonId,
+    zoneIds: record.metadata && record.metadata.zoneIds,
+    jobPostingId: record.metadata && record.metadata.jobPostingId
+  })
+);
+
+const findPriorPurchaseRecord = async ({ studentId, purchaseType, purchaseKey }) => {
+  const candidates = await PaymentRecord.find({
+    studentId,
+    purchaseType,
+    status: { $in: ['pending', 'processing'] }
+  }).sort({ createdAt: -1 });
+
+  return candidates.find((record) => recordPurchaseKey(record) === purchaseKey) || null;
+};
+
+// Marks an earlier unpaid record as failed so a new order can replace it, but ONLY while the record is still
+// open (pending or already failed). The check and the write are one atomic update, so a record that was paid,
+// claimed for fulfilment or completed between the gateway lookup and this write is never overwritten.
+// Returns true when the record was invalidated (or already failed); false when it changed under us, in which
+// case the caller must NOT issue a new payable order.
+const invalidateRecordIfOpen = async (record, existingOrder, reason = null) => {
+  const result = await PaymentRecord.updateOne(
+    { _id: record._id, status: { $in: ['pending', 'failed'] } },
+    {
+      $set: {
+        status: 'failed',
+        gatewayResponse: {
+          ...(record.gatewayResponse || {}),
+          invalidatedAt: new Date().toISOString(),
+          razorpayStatus: existingOrder ? existingOrder.status : 'not_found',
+          ...(reason ? { reason } : {})
+        }
+      }
+    }
+  );
+
+  if (result.matchedCount !== 1) {
+    console.error(JSON.stringify({
+      event: 'payment_record_changed_during_check',
+      recordId: String(record._id),
+      type: record.purchaseType
+    }));
+    return false;
+  }
+
+  return true;
+};
+
+const paymentRecordChangedBody = (what) => ({
+  error: `A previous payment for this ${what} is still being applied to your account. Please do not pay again.`,
+  code: 'PAYMENT_PENDING_FULFILMENT'
+});
+
+// Decides what to do about an earlier unpaid order for the same purchase:
+//   reuse    - Razorpay says it is still open with the same amount and currency
+//   respond  - it is paid but not yet applied (never issue a second payable order), or it could
+//              not be checked right now
+//   proceed  - it is stale or gone and has been invalidated; a new order may be created
+const resolvePriorPurchaseOrder = async ({ record, payableAmount, currency, lock }) => {
+  let existingOrder = null;
+
+  try {
+    // Bounded like the other gateway calls made while the order lock is held: a gateway that never answers
+    // must not keep the lock (and the student's request) open until the lock expires.
+    existingOrder = await orderLock.withTimeout(
+      getRazorpayInstance().orders.fetch(record.razorpayOrderId),
+      orderLock.timings.razorpayWaitMs,
+      'Razorpay order lookup'
+    );
+  } catch (fetchError) {
+    if (fetchError.code === 'ORDER_CALL_TIMEOUT') {
+      // Nothing is created: without knowing the earlier order's state a new order could be a second one.
+      console.error(JSON.stringify({ event: 'order_lookup_timeout', label: 'purchase order guard' }));
+      return { action: 'respond', status: 503, body: GATEWAY_TIMEOUT_BODY };
+    }
+
+    // Only treat the order as gone when Razorpay says it does not exist. A network or gateway
+    // error must not start a second order for a payment that may have succeeded.
+    if (fetchError.statusCode !== 400 && fetchError.statusCode !== 404) {
+      console.error('Could not check previous order:', fetchError.message);
+      return {
+        action: 'respond',
+        status: 503,
+        body: { error: 'Could not check your previous order. Please try again.' }
+      };
+    }
+  }
+
+  // The lookup can take a while. If this request's lock expired meanwhile and another request took over, that
+  // request now owns the purchase: this one must not reuse, invalidate or fulfil anything.
+  if (lock && !(await orderLock.verifyStillOwner(lock))) {
+    console.error(JSON.stringify({ event: 'order_lock_lost', stage: 'earlier_order_check', type: record.purchaseType }));
+    return { action: 'respond', status: 409, body: PAYMENT_IN_PROGRESS_BODY };
+  }
+
+  // 'created' (open) and 'attempted' (a payment was tried on it) are both still payable on the SAME order.
+  // An attempted order is ALWAYS reused, never replaced (even if currency/price changed): a payment may be in flight on it.
+  if (existingOrder && (existingOrder.status === 'created' || existingOrder.status === 'attempted')) {
+    if (existingOrder.status === 'attempted' || (existingOrder.amount === payableAmount && existingOrder.currency === currency)) {
+      return { action: 'reuse', order: existingOrder, record };
+    }
+
+    if (!(await invalidateRecordIfOpen(record, existingOrder, existingOrder.currency === currency ? 'price_changed' : 'currency_changed'))) {
+      return { action: 'respond', status: 409, body: paymentRecordChangedBody('purchase') };
+    }
+
+    return { action: 'proceed' };
+  }
+
+  if (existingOrder && existingOrder.status === 'paid') {
+    let outcome;
+
+    try {
+      outcome = await fulfilFromGateway(record._id, {
+        source: 'order_guard',
+        gatewayTimeoutMs: orderLock.timings.razorpayWaitMs
+      });
+    } catch (lookupError) {
+      if (lookupError && lookupError.code === 'ORDER_CALL_TIMEOUT') {
+        // Paid earlier order, gateway silent: status unknown, so no new payment is offered.
+        console.error(JSON.stringify({ event: 'payment_lookup_timeout', label: 'purchase order guard' }));
+        return { action: 'respond', status: 409, body: paymentLookupTimeoutBody('purchase') };
+      }
+
+      throw lookupError;
+    }
+
+    if (outcome.status === OUTCOME.FULFILLED || outcome.status === OUTCOME.ALREADY_FULFILLED) {
+      return {
+        action: 'respond',
+        status: 409,
+        body: {
+          error: 'Your previous payment for this purchase has now been applied to your account.',
+          code: 'PAYMENT_ALREADY_APPLIED'
+        }
+      };
+    }
+
+    return {
+      action: 'respond',
+      status: 409,
+      body: {
+        error: outcome.status === OUTCOME.HELD && outcome.message
+          ? outcome.message
+          : 'A previous payment for this purchase is still being applied to your account. Please do not pay again.',
+        code: 'PAYMENT_PENDING_FULFILMENT',
+        ...(outcome.reason ? { reason: outcome.reason } : {})
+      }
+    };
+  }
+
+  // The gateway no longer knows the order: invalidate it and re-order, but only if nobody has claimed or
+  // completed the record in the meantime.
+  if (!(await invalidateRecordIfOpen(record, existingOrder))) {
+    return { action: 'respond', status: 409, body: paymentRecordChangedBody('purchase') };
+  }
+
+  return { action: 'proceed' };
+};
+
+// Creates (or reuses) the payable order for one add-on / pay-per-job purchase while holding the
+// order lock. Returns { action: 'created' | 'reuse' | 'respond', ... }.
+const placePurchaseOrder = async ({ student, purchaseType, purchaseKey, amount, currency, notes, metadata, onRecorded = null }) => {
+  const payableAmount = toSmallestUnit(amount);
+
+  const outcome = await orderLock.withOrderLock(purchaseKey, { studentId: student._id, purchaseType }, async (lock) => {
+    const prior = await findPriorPurchaseRecord({ studentId: student._id, purchaseType, purchaseKey });
+
+    if (prior) {
+      const resolution = await resolvePriorPurchaseOrder({ record: prior, payableAmount, currency, lock });
+
+      if (resolution.action !== 'proceed') {
+        return resolution;
+      }
+    }
+
+    // Stop waiting for a slow gateway well before the lock could expire. The call cannot be
+    // aborted, so a late order is an unexposed orphan (never paid through the UI).
+    const order = await orderLock.withTimeout(
+      getRazorpayInstance().orders.create({ amount: payableAmount, currency, notes }),
+      orderLock.timings.razorpayWaitMs,
+      'Razorpay order creation'
+    );
+
+    // Commit check: still the owner, with margin left. A request that lost its lock while
+    // waiting for Razorpay must not expose or record its order.
+    if (!(await orderLock.verifyStillOwner(lock))) {
+      console.error(JSON.stringify({
+        event: 'order_lock_lost',
+        orderId: order.id,
+        type: purchaseType,
+        studentId: String(student._id)
+      }));
+
+      return { action: 'respond', status: 409, body: PAYMENT_IN_PROGRESS_BODY };
+    }
+
+    const record = await createPendingPaymentRecord({
+      studentId: student._id,
+      purchaseType,
+      amount,
+      currency,
+      order,
+      metadata: { ...metadata, purchaseKey }
+    });
+
+    if (onRecorded) {
+      await onRecorded({ order, record });
+    }
+
+    return { action: 'created', order, record };
+  });
+
+  return outcome.acquired
+    ? outcome.result
+    : { action: 'respond', status: 409, body: PAYMENT_IN_PROGRESS_BODY };
+};
+
+const respondToPurchaseError = (res, error, label) => {
+  if (error && error.code === 'ORDER_CALL_TIMEOUT') {
+    console.error(JSON.stringify({ event: 'order_create_timeout', label }));
+    return res.status(503).json(GATEWAY_TIMEOUT_BODY);
+  }
+
+  console.error(`${label} error:`, error);
+  return res.status(500).json({ error: 'Server error' });
+};
+
 exports.purchaseZoneAddon = async (req, res) => {
   try {
     const { addonId, zoneIds } = req.body;
     const currency = normalizeCurrency(req.body?.currency, 'INR');
 
+    if (!addonId || !mongoose.Types.ObjectId.isValid(addonId)) {
+      return res.status(400).json({ error: 'Valid addonId is required' });
+    }
+
     if (!currency) {
       return res.status(400).json({ error: 'currency must be INR or USD' });
     }
+
+    const { keyId } = getRazorpayCredentials();
 
     const student = await Student.findOne({ userId: req.user.userId });
     if (!student) {
@@ -704,6 +1138,10 @@ exports.purchaseZoneAddon = async (req, res) => {
         return res.status(400).json({
           error: `Must select exactly ${addon.zoneCount} zone(s)`
         });
+      }
+
+      if (zoneIds.some((zId) => !mongoose.Types.ObjectId.isValid(zId))) {
+        return res.status(400).json({ error: 'Invalid zone ID(s)' });
       }
 
       const { getAccessibleZones } = require('../services/zoneAccessService');
@@ -732,40 +1170,45 @@ exports.purchaseZoneAddon = async (req, res) => {
       return res.status(400).json({ error: 'Addon price not configured for this currency' });
     }
 
-    const razorpay = getRazorpayInstance();
-    const order = await razorpay.orders.create({
-      amount: Math.round(amount * 100),
+    const purchaseKey = orderLock.buildPurchaseKey({
+      studentId: student._id,
+      purchaseType: 'zone_addon',
+      addonId: addon._id,
+      zoneIds: addon.unlockAllZones ? [] : zoneIds
+    });
+
+    const placed = await placePurchaseOrder({
+      student,
+      purchaseType: 'zone_addon',
+      purchaseKey,
+      amount,
       currency,
       notes: {
         type: 'zone_addon',
         studentId: student._id.toString(),
         addonId: addon._id.toString(),
         zoneIds: addon.unlockAllZones ? 'all' : JSON.stringify(zoneIds)
-      }
-    });
-
-    await createPendingPaymentRecord({
-      studentId: student._id,
-      purchaseType: 'zone_addon',
-      amount,
-      currency,
-      order,
+      },
       metadata: {
         addonId: String(addon._id),
         zoneIds: addon.unlockAllZones ? [] : zoneIds.map(String)
       }
     });
 
+    if (placed.action === 'respond') {
+      return res.status(placed.status).json(placed.body);
+    }
+
     res.json({
-      orderId: order.id,
-      amount: order.amount,
-      currency: order.currency,
-      key: process.env.RAZORPAY_KEY_ID,
-      addon: { id: addon._id, name: addon.name }
+      orderId: placed.order.id,
+      amount: placed.order.amount,
+      currency: placed.order.currency,
+      key: keyId,
+      addon: { id: addon._id, name: addon.name },
+      ...(placed.action === 'reuse' ? { reused: true } : {})
     });
   } catch (error) {
-    console.error('Purchase zone addon error:', error);
-    res.status(500).json({ error: 'Server error' });
+    respondToPurchaseError(res, error, 'Purchase zone addon');
   }
 };
 
@@ -780,13 +1223,15 @@ exports.initiatePayPerJob = async (req, res) => {
     const jobId = req.params.jobId || req.body.jobId;
     const currency = normalizeCurrency(req.body?.currency, 'INR');
 
-    if (!jobId) {
-      return res.status(400).json({ error: 'jobId is required' });
+    if (!jobId || !mongoose.Types.ObjectId.isValid(jobId)) {
+      return res.status(400).json({ error: 'Valid jobId is required' });
     }
 
     if (!currency) {
       return res.status(400).json({ error: 'currency must be INR or USD' });
     }
+
+    const { keyId } = getRazorpayCredentials();
 
     const student = await Student.findOne({ userId: req.user.userId });
     if (!student) {
@@ -813,16 +1258,9 @@ exports.initiatePayPerJob = async (req, res) => {
     const payPerJobPricing = await Addon.getPayPerJobPricing();
     const amount = currency === 'INR' ? payPerJobPricing.priceINR : payPerJobPricing.priceUSD;
 
-    const razorpay = getRazorpayInstance();
-    const order = await razorpay.orders.create({
-      amount: Math.round(amount * 100),
-      currency,
-      notes: {
-        type: 'pay_per_job',
-        studentId: student._id.toString(),
-        jobPostingId: jobId
-      }
-    });
+    if (typeof amount !== 'number' || !isValidAmount(toSmallestUnit(amount))) {
+      return res.status(400).json({ error: 'Pay-per-job price is not configured for this currency' });
+    }
 
     // The payment record is written FIRST: it is what lets a later verify or webhook fulfil
     // this order. The purchase id is reserved in its metadata, and fulfilment creates the
@@ -830,36 +1268,52 @@ exports.initiatePayPerJob = async (req, res) => {
     // end up with two purchases and an earlier order is never overwritten.
     const purchaseId = new mongoose.Types.ObjectId();
 
-    await createPendingPaymentRecord({
+    const purchaseKey = orderLock.buildPurchaseKey({
       studentId: student._id,
       purchaseType: 'pay_per_job',
-      amount,
-      currency,
-      order,
-      metadata: { jobPostingId: String(jobId), purchaseId: String(purchaseId) }
+      jobPostingId: job._id
     });
 
-    const purchase = await PayPerJobPurchase.create({
-      _id: purchaseId,
-      studentId: student._id,
-      jobPostingId: jobId,
+    const placed = await placePurchaseOrder({
+      student,
+      purchaseType: 'pay_per_job',
+      purchaseKey,
       amount,
       currency,
-      razorpayOrderId: order.id,
-      status: 'pending'
+      notes: {
+        type: 'pay_per_job',
+        studentId: student._id.toString(),
+        jobPostingId: jobId
+      },
+      metadata: { jobPostingId: String(jobId), purchaseId: String(purchaseId) },
+      // Written inside the lock, right after the record, exactly as before.
+      onRecorded: ({ order }) => PayPerJobPurchase.create({
+        _id: purchaseId,
+        studentId: student._id,
+        jobPostingId: jobId,
+        amount,
+        currency,
+        razorpayOrderId: order.id,
+        status: 'pending'
+      })
     });
+
+    if (placed.action === 'respond') {
+      return res.status(placed.status).json(placed.body);
+    }
 
     res.json({
-      orderId: order.id,
-      amount: order.amount,
-      currency: order.currency,
-      key: process.env.RAZORPAY_KEY_ID,
-      purchaseId: purchase._id,
-      job: { id: job._id, title: job.title }
+      orderId: placed.order.id,
+      amount: placed.order.amount,
+      currency: placed.order.currency,
+      key: keyId,
+      // A reused order keeps the purchase id that was reserved when it was first created.
+      purchaseId: placed.action === 'reuse' ? placed.record.metadata.purchaseId : purchaseId,
+      job: { id: job._id, title: job.title },
+      ...(placed.action === 'reuse' ? { reused: true } : {})
     });
   } catch (error) {
-    console.error('Initiate pay per job error:', error);
-    res.status(500).json({ error: 'Server error' });
+    respondToPurchaseError(res, error, 'Initiate pay per job');
   }
 };
 
@@ -874,9 +1328,15 @@ exports.purchaseJobsAddon = async (req, res) => {
     const { addonId } = req.body;
     const currency = normalizeCurrency(req.body?.currency, 'INR');
 
+    if (!addonId || !mongoose.Types.ObjectId.isValid(addonId)) {
+      return res.status(400).json({ error: 'Valid addonId is required' });
+    }
+
     if (!currency) {
       return res.status(400).json({ error: 'currency must be INR or USD' });
     }
+
+    const { keyId } = getRazorpayCredentials();
 
     const student = await Student.findOne({ userId: req.user.userId });
     if (!student) {
@@ -898,36 +1358,40 @@ exports.purchaseJobsAddon = async (req, res) => {
       return res.status(400).json({ error: 'Addon price not configured for this currency' });
     }
 
-    const razorpay = getRazorpayInstance();
-    const order = await razorpay.orders.create({
-      amount: Math.round(amount * 100),
+    const purchaseKey = orderLock.buildPurchaseKey({
+      studentId: student._id,
+      purchaseType: 'jobs_addon',
+      addonId: addon._id
+    });
+
+    const placed = await placePurchaseOrder({
+      student,
+      purchaseType: 'jobs_addon',
+      purchaseKey,
+      amount,
       currency,
       notes: {
         type: 'jobs_addon',
         studentId: student._id.toString(),
         addonId: addon._id.toString()
-      }
-    });
-
-    await createPendingPaymentRecord({
-      studentId: student._id,
-      purchaseType: 'jobs_addon',
-      amount,
-      currency,
-      order,
+      },
       metadata: { addonId: String(addon._id) }
     });
 
+    if (placed.action === 'respond') {
+      return res.status(placed.status).json(placed.body);
+    }
+
     res.json({
-      orderId: order.id,
-      amount: order.amount,
-      currency: order.currency,
-      key: process.env.RAZORPAY_KEY_ID,
-      addon: { id: addon._id, name: addon.name, jobCredits: addon.jobCreditCount }
+      orderId: placed.order.id,
+      amount: placed.order.amount,
+      currency: placed.order.currency,
+      key: keyId,
+      addon: { id: addon._id, name: addon.name, jobCredits: addon.jobCreditCount },
+      ...(placed.action === 'reuse' ? { reused: true } : {})
     });
   } catch (error) {
-    console.error('Purchase jobs addon error:', error);
-    res.status(500).json({ error: 'Server error' });
+    respondToPurchaseError(res, error, 'Purchase jobs addon');
   }
 };
 
