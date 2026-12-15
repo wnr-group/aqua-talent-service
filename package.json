@@ -10,7 +10,8 @@
     "seed": "node scripts/seed.js",
     "seed:pricing": "node scripts/seed-pricing-and-zones.js",
     "reset": "node scripts/reset.js",
-    "migrate:remove-company-spotlight": "node scripts/remove-company-spotlight.js"
+    "migrate:remove-company-spotlight": "node scripts/remove-company-spotlight.js",
+    "repair:quota-subscription-status": "node scripts/repair-quota-subscription-status.js"
   },
   "keywords": [],
   "author": "",
