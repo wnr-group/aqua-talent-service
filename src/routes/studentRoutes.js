@@ -54,11 +54,11 @@ router.post(
 router.delete('/profile/video', requireAuth, requireUserType('student'), studentMediaController.deleteIntroVideo);
 router.get('/profile/completeness', requireAuth, requireUserType('student'), studentController.getProfileCompleteness);
 
-// Subscription endpoints (require student auth)
+// Subscription endpoints (require student auth).
+// Read-only by design: a student can never create, change or cancel a subscription
+// directly. Paid plans are activated only by server-verified payment fulfilment
+// (paymentController) or by an admin (PATCH /api/admin/students/:studentId/subscription).
 router.get('/subscription', requireAuth, requireUserType('student'), subscriptionController.getCurrentSubscription);
-router.post('/subscription', requireAuth, requireUserType('student'), subscriptionController.createOrUpgradeSubscription);
-router.patch('/subscription', requireAuth, requireUserType('student'), subscriptionController.updateSubscription);
-router.delete('/subscription', requireAuth, requireUserType('student'), subscriptionController.cancelSubscription);
 router.get('/payments', requireAuth, requireUserType('student'), subscriptionController.getPaymentHistory);
 
 // Zone-related endpoints
