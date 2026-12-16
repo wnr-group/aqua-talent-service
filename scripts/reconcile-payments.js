@@ -10,7 +10,14 @@
  * so running this repeatedly, or at the same time as live traffic, cannot grant anything twice.
  *
  * What it never does: create records, touch completed / paid / refunded records (the claim
- * refuses them), or change anything except through the fulfilment service.
+ * refuses them), or change anything except through the fulfilment service. HELD records (a
+ * payment that could not be applied and needs a person) are skipped unless --retry-held is given.
+ *
+ * Coverage: every eligible record in the age window is visited. Records are read newest first in
+ * pages of --limit, walking a (createdAt, _id) cursor, so a pile of abandoned checkouts can never
+ * hide a recent paid-but-unfulfilled payment, and records that share a timestamp are neither
+ * skipped nor visited twice. The script does not schedule itself: run it from a scheduler you
+ * control (see docs/payment-reconciliation-and-held-recovery.md).
  *
  * Safe by default:
  *   - Dry run unless --apply: reads records and asks Razorpay about each order, writes nothing.
@@ -21,20 +28,22 @@
  * Usage:
  *   node scripts/reconcile-payments.js
  *   node scripts/reconcile-payments.js --apply --confirm-db=<dbName>
- *   Options: --min-age-minutes=15 (default)  --max-age-days=30 (default)  --limit=200 (default)
- *            --allow-live
+ *   Options: --min-age-minutes=15 (default)  --max-age-days=30 (default)
+ *            --limit=200 (page size, not a cap)  --allow-live  --retry-held
  */
 
 const DEFAULTS = { minAgeMinutes: 15, maxAgeDays: 30, limit: 200 };
 
 const parseArgs = (argv) => {
-  const args = { apply: false, allowLive: false, ...DEFAULTS };
+  const args = { apply: false, allowLive: false, retryHeld: false, ...DEFAULTS };
 
   for (const arg of argv) {
     if (arg === '--apply') {
       args.apply = true;
     } else if (arg === '--allow-live') {
       args.allowLive = true;
+    } else if (arg === '--retry-held') {
+      args.retryHeld = true;
     } else if (arg.startsWith('--confirm-db=')) {
       args.confirmDb = arg.slice('--confirm-db='.length);
     } else if (arg.startsWith('--min-age-minutes=')) {
@@ -59,14 +68,26 @@ const parseArgs = (argv) => {
 
 // Only records a fulfilment could still act on. Completed, paid and refunded are excluded
 // here and again by the claim in the service.
-const buildQuery = (args, now = Date.now()) => ({
-  status: { $in: ['pending', 'failed', 'processing'] },
-  razorpayOrderId: { $type: 'string' },
-  createdAt: {
-    $lt: new Date(now - args.minAgeMinutes * 60 * 1000),
-    $gt: new Date(now - args.maxAgeDays * 24 * 60 * 60 * 1000)
-  }
-});
+const buildQuery = (args, now = Date.now(), cursor = null) => {
+  const query = {
+    status: { $in: args.retryHeld ? ['pending', 'failed', 'processing', 'held'] : ['pending', 'failed', 'processing'] },
+    razorpayOrderId: { $type: 'string' },
+    createdAt: {
+      $lt: new Date(now - args.minAgeMinutes * 60 * 1000),
+      $gt: new Date(now - args.maxAgeDays * 24 * 60 * 60 * 1000)
+    }
+  };
+
+  // Keyset cursor over the sort order (createdAt desc, _id desc): everything strictly after the last record seen.
+  return cursor
+    ? {
+      $and: [
+        query,
+        { $or: [{ createdAt: { $lt: cursor.createdAt } }, { createdAt: cursor.createdAt, _id: { $lt: cursor._id } }] }
+      ]
+    }
+    : query;
+};
 
 const describeRecord = (record) =>
   `record=${record._id} type=${record.purchaseType || 'subscription'} order=${record.razorpayOrderId} `
@@ -81,41 +102,59 @@ const reconcile = async ({ PaymentRecord, fulfilFromGateway, dbName, keyMode, no
     throw new Error(`--apply requires --confirm-db=${dbName} (connected database). Refusing to write.`);
   }
 
-  const candidates = await PaymentRecord.find(buildQuery(args, now))
-    .sort({ createdAt: 1 })
-    .limit(args.limit)
-    .lean();
+  // The window is fixed once, so records that age into it while the run is going do not shift the paging.
+  const runNow = now === undefined ? Date.now() : now;
 
   log(`Connected database: ${dbName}; Razorpay key mode: ${keyMode}`);
-  log(`Candidates (pending / failed / processing, ${args.minAgeMinutes} min to ${args.maxAgeDays} days old): ${candidates.length}`);
+  log(`Scanning (${args.retryHeld ? 'pending / failed / processing / HELD' : 'pending / failed / processing'}, ${args.minAgeMinutes} min to ${args.maxAgeDays} days old), newest first, ${args.limit} per page`);
 
   const counts = {};
   const failures = [];
+  let visited = 0;
+  let cursor = null;
 
-  for (const record of candidates) {
-    let outcome;
+  for (;;) {
+    const page = await PaymentRecord.find(buildQuery(args, runNow, cursor))
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(args.limit)
+      .lean();
 
-    try {
-      outcome = await fulfilFromGateway(record._id, { source: 'reconciliation', dryRun: !args.apply });
-    } catch (error) {
-      outcome = { status: 'error', message: error.message };
+    for (const record of page) {
+      let outcome;
+
+      try {
+        outcome = await fulfilFromGateway(record._id, { source: 'reconciliation', dryRun: !args.apply, retryHeld: args.retryHeld });
+      } catch (error) {
+        outcome = { status: 'error', message: error.message };
+      }
+
+      counts[outcome.status] = (counts[outcome.status] || 0) + 1;
+
+      if (outcome.status === 'error' || outcome.status === 'retryable_failure') {
+        failures.push(record._id);
+      }
+
+      log(`  ${outcome.status.padEnd(20)} ${describeRecord(record)}${outcome.reason ? ` reason=${outcome.reason}` : ''}${outcome.message ? ` message=${outcome.message}` : ''}`);
     }
 
-    counts[outcome.status] = (counts[outcome.status] || 0) + 1;
+    visited += page.length;
 
-    if (outcome.status === 'error' || outcome.status === 'retryable_failure') {
-      failures.push(record._id);
+    if (page.length < args.limit) {
+      break;
     }
 
-    log(`  ${outcome.status.padEnd(20)} ${describeRecord(record)}${outcome.reason ? ` reason=${outcome.reason}` : ''}${outcome.message ? ` message=${outcome.message}` : ''}`);
+    const last = page[page.length - 1];
+    cursor = { createdAt: last.createdAt, _id: last._id };
   }
+
+  log(`Records visited: ${visited}`);
 
   log(`\nSummary: ${JSON.stringify(counts)}`);
   log(args.apply
     ? 'APPLIED: records above reported as "fulfilled" were fulfilled through the shared service.'
     : 'DRY RUN: nothing was changed. "would_fulfil" records would be fulfilled with --apply --confirm-db=<dbName>.');
 
-  return { counts, failures, candidates: candidates.length };
+  return { counts, failures, candidates: visited };
 };
 
 const main = async () => {

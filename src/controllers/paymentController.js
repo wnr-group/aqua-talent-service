@@ -299,7 +299,7 @@ const ensureRecordForOrder = async ({ orderId, student = null }) => {
   } catch (error) {
     // A concurrent verify or webhook created it first.
     if (error.code === 11000) {
-      return PaymentRecord.findOne({ razorpayOrderId: orderId });
+      return PaymentRecord.findOne({ razorpayOrderId: orderId, studentId: owner._id });
     }
 
     throw error;
@@ -534,8 +534,13 @@ exports.createOrder = async (req, res) => {
       const existingPendingOrder = await PaymentRecord.findOne({
         studentId: student._id,
         serviceId: service._id,
-        status: { $in: ['pending', 'processing'] }
+        status: { $in: ['pending', 'processing', 'held'] }
       }).sort({ createdAt: -1 });
+
+      // A held payment for this plan wins over any newer open record: the student must not pay again.
+      if (existingPendingOrder && (existingPendingOrder.status === 'held' || await PaymentRecord.exists({ studentId: student._id, serviceId: service._id, status: 'held' }))) {
+        return { status: 409, body: heldForReviewBody('plan') };
+      }
 
       if (existingPendingOrder) {
         let existingOrder = null;
@@ -562,6 +567,14 @@ exports.createOrder = async (req, res) => {
             return { status: 503, body: { error: 'Could not check your previous order. Please try again.' } };
           }
         }
+
+        const checked = await resolveOrderWithPayments(existingOrder, payableAmount, currency);
+
+        if (checked.failure) {
+          return { status: 503, body: checked.failure === 'timeout' ? GATEWAY_TIMEOUT_BODY : PAYMENT_CHECK_FAILED_BODY };
+        }
+
+        existingOrder = checked.order;
 
         // The lookup can take a while. If this request's lock expired meanwhile and another request took
         // over, that request now owns the purchase: this one must not reuse, invalidate or fulfil anything.
@@ -773,8 +786,6 @@ exports.handleWebhook = async (req, res) => {
     const webhookSignature = req.headers['x-razorpay-signature'];
     const webhookSecret = process.env.RAZORPAY_WEBHOOK_SECRET;
 
-    console.log('Webhook event received:', req.body?.event);
-
     if (!webhookSecret) {
       // Not configured: say so loudly (and let Razorpay retry) instead of acknowledging.
       console.error('Razorpay webhook secret is not configured');
@@ -786,7 +797,14 @@ exports.handleWebhook = async (req, res) => {
       return res.status(400).json({ received: false, error: 'Missing signature' });
     }
 
-    const rawBody = req.rawBody || JSON.stringify(req.body || {});
+    // The signature covers the exact bytes Razorpay sent. Without them it cannot be checked, so the request is
+    // refused: re-serialising the parsed body would not reproduce those bytes.
+    if (!req.rawBody) {
+      console.error('Razorpay webhook raw body is not available');
+      return res.status(400).json({ received: false, error: 'Missing body' });
+    }
+
+    const rawBody = req.rawBody;
     const generatedSignature = buildWebhookSignature(rawBody, webhookSecret);
 
     if (!timingSafeCompare(generatedSignature, webhookSignature)) {
@@ -795,6 +813,9 @@ exports.handleWebhook = async (req, res) => {
     }
 
     const event = req.body || {};
+
+    // Logged only after the signature is verified (the event name is attacker-controlled until then).
+    console.log('Webhook event received:', String(event.event).slice(0, 64));
 
     if (!HANDLED_WEBHOOK_EVENTS.has(event.event)) {
       return res.status(200).json({ received: true });
@@ -829,7 +850,12 @@ exports.handleWebhook = async (req, res) => {
     // Anything still unfinished that a retry can fix is NOT acknowledged, so Razorpay
     // redelivers. Completed, held-for-review and mismatched payments are acknowledged: a
     // redelivery would not change them, and they stay visible on the payment record.
-    if (outcome.status === OUTCOME.IN_PROGRESS || outcome.status === OUTCOME.RETRYABLE_FAILURE) {
+    // An order-level event with no captured payment at the gateway yet is retried too: the capture may follow.
+    if (
+      outcome.status === OUTCOME.IN_PROGRESS
+      || outcome.status === OUTCOME.RETRYABLE_FAILURE
+      || (!hasPaymentEntity && outcome.status === OUTCOME.NO_CAPTURED_PAYMENT && isRecentRecord(paymentRecord))
+    ) {
       return res.status(503).json({ received: false, retry: true });
     }
 
@@ -883,10 +909,13 @@ const findPriorPurchaseRecord = async ({ studentId, purchaseType, purchaseKey })
   const candidates = await PaymentRecord.find({
     studentId,
     purchaseType,
-    status: { $in: ['pending', 'processing'] }
+    status: { $in: ['pending', 'processing', 'held'] }
   }).sort({ createdAt: -1 });
 
-  return candidates.find((record) => recordPurchaseKey(record) === purchaseKey) || null;
+  const matching = candidates.filter((record) => recordPurchaseKey(record) === purchaseKey);
+
+  // A held payment for this purchase wins over any newer open record: the student must not pay again.
+  return matching.find((record) => record.status === 'held') || matching[0] || null;
 };
 
 // Marks an earlier unpaid record as failed so a new order can replace it, but ONLY while the record is still
@@ -922,6 +951,61 @@ const invalidateRecordIfOpen = async (record, existingOrder, reason = null) => {
   return true;
 };
 
+const PAYMENT_CHECK_FAILED_BODY = { error: 'Could not check your previous order. Please try again.' };
+
+// A payment received but not applied, kept for review: a new order for the same purchase is refused explicitly
+// (the student must not pay again) instead of being blocked by a record that looks endlessly pending.
+// An order-level event with no captured payment is only worth redelivering while the order is young; an old one
+// (for example a manual-capture account) is left to reconciliation instead of a long retry storm against the gateway.
+const isRecentRecord = (record) => Date.now() - new Date(record.createdAt).getTime() < 24 * 60 * 60 * 1000;
+
+const heldForReviewBody = (what) => ({
+  error: `Your earlier payment for this ${what} was received but could not be applied automatically. It has been kept for review. Please do not pay again; contact support.`,
+  code: 'PAYMENT_HELD_FOR_REVIEW'
+});
+
+// The gateway's order status can lag behind its payments (or the order may be stale after a price change). Before
+// an earlier order may be invalidated, look at its PAYMENTS: a captured payment means the order is paid and must be
+// fulfilled, an authorized or in-flight one means it must be reused, and only an order with no live payment may be
+// replaced. If the payments cannot be read, nothing is replaced. Returns { order } or { failure: 'timeout' | 'error' }.
+const resolveOrderWithPayments = async (order, payableAmount, currency) => {
+  const sameOpenOrder = order && order.status === 'created' && order.amount === payableAmount && order.currency === currency;
+
+  if (!order || order.status === 'attempted' || order.status === 'paid' || sameOpenOrder) {
+    return { order };
+  }
+
+  let result;
+
+  try {
+    result = await orderLock.withTimeout(
+      getRazorpayInstance().orders.fetchPayments(order.id),
+      orderLock.timings.razorpayWaitMs,
+      'Razorpay payment lookup'
+    );
+  } catch (lookupError) {
+    if (lookupError && lookupError.code === 'ORDER_CALL_TIMEOUT') {
+      console.error(JSON.stringify({ event: 'order_payments_lookup_timeout' }));
+      return { failure: 'timeout' };
+    }
+
+    console.error('Could not check payments of previous order:', lookupError && lookupError.message);
+    return { failure: 'error' };
+  }
+
+  const payments = (result && result.items) || [];
+
+  if (payments.some((payment) => payment.status === 'captured')) {
+    return { order: { ...order, status: 'paid' } };
+  }
+
+  if (payments.some((payment) => payment.status === 'authorized' || payment.status === 'created')) {
+    return { order: { ...order, status: 'attempted' } };
+  }
+
+  return { order };
+};
+
 const paymentRecordChangedBody = (what) => ({
   error: `A previous payment for this ${what} is still being applied to your account. Please do not pay again.`,
   code: 'PAYMENT_PENDING_FULFILMENT'
@@ -933,6 +1017,10 @@ const paymentRecordChangedBody = (what) => ({
 //              not be checked right now
 //   proceed  - it is stale or gone and has been invalidated; a new order may be created
 const resolvePriorPurchaseOrder = async ({ record, payableAmount, currency, lock }) => {
+  if (record.status === 'held') {
+    return { action: 'respond', status: 409, body: heldForReviewBody('purchase') };
+  }
+
   let existingOrder = null;
 
   try {
@@ -961,6 +1049,18 @@ const resolvePriorPurchaseOrder = async ({ record, payableAmount, currency, lock
       };
     }
   }
+
+  const checked = await resolveOrderWithPayments(existingOrder, payableAmount, currency);
+
+  if (checked.failure) {
+    return {
+      action: 'respond',
+      status: 503,
+      body: checked.failure === 'timeout' ? GATEWAY_TIMEOUT_BODY : PAYMENT_CHECK_FAILED_BODY
+    };
+  }
+
+  existingOrder = checked.order;
 
   // The lookup can take a while. If this request's lock expired meanwhile and another request took over, that
   // request now owns the purchase: this one must not reuse, invalidate or fulfil anything.

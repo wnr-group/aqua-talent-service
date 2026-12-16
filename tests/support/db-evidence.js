@@ -121,6 +121,17 @@ async function run(command, args, db, verified) {
     const userDocs = await users.find({ username: lower }).project({ _id: 1 }).toArray();
     const userIds = userDocs.map(function (u) { return u._id; });
 
+    // Payment data created by the payment browser checks (records, add-on ledger, zones, pay-per-job purchases).
+    if (studentIds.length) {
+      const subDocs = await subscriptions.find({ studentId: { $in: studentIds } }).project({ _id: 1 }).toArray();
+      const subIds = subDocs.map(function (s) { return s._id; });
+
+      await db.collection('paymentrecords').deleteMany({ studentId: { $in: studentIds } });
+      await db.collection('pay_per_job_purchases').deleteMany({ studentId: { $in: studentIds } });
+      await db.collection('subscription_addons').deleteMany({ subscriptionId: { $in: subIds } });
+      await db.collection('subscription_zones').deleteMany({ subscriptionId: { $in: subIds } });
+    }
+
     const removedSubs = studentIds.length ? (await subscriptions.deleteMany({ studentId: { $in: studentIds } })).deletedCount : 0;
     const removedNotes = userIds.length ? (await db.collection('notifications').deleteMany({ recipientId: { $in: userIds } })).deletedCount : 0;
     // Fixture data created by this suite (zones, jobs, plans, companies, applications).
@@ -269,7 +280,7 @@ async function run(command, args, db, verified) {
   if (command === 'find' || command === 'count') {
     const mongoose = require('mongoose');
     const collection = String(args[0] || '');
-    const allowed = ['users', 'students', 'companies', 'jobpostings', 'applications', 'activesubscriptions', 'availableservices', 'addons', 'paymentrecords', 'zones', 'zone_countries', 'plan_zones'];
+    const allowed = ['users', 'students', 'companies', 'jobpostings', 'applications', 'activesubscriptions', 'availableservices', 'addons', 'paymentrecords', 'subscription_addons', 'subscription_zones', 'pay_per_job_purchases', 'zones', 'zone_countries', 'plan_zones'];
 
     if (allowed.indexOf(collection) === -1) {
       throw new Error('collection not allowed: ' + collection);
@@ -302,6 +313,19 @@ async function run(command, args, db, verified) {
 
     const docs = await db.collection(collection).find(filter, { projection: { passwordHash: 0 } }).limit(50).toArray();
     return { count: docs.length, docs: JSON.parse(JSON.stringify(docs)) };
+  }
+
+  if (command === 'set-payment-status') {
+    // QA fixture for the "upgrade after refund" browser scenario: marks ONE payment record (by gateway order id)
+    // refunded / paid / etc. The gateway is simulated, so this stands in for an operator recording the refund.
+    const allowedStatus = ['pending', 'processing', 'paid', 'completed', 'failed', 'refunded', 'held'];
+
+    if (!String(args[0] || '').startsWith('order_stub_') || allowedStatus.indexOf(args[1]) === -1) {
+      throw new Error('set-payment-status needs a simulated order id (order_stub_*) and a valid status');
+    }
+
+    const changed = await db.collection('paymentrecords').updateOne({ razorpayOrderId: args[0] }, { $set: { status: args[1] } });
+    return { matched: changed.matchedCount, modified: changed.modifiedCount };
   }
 
   if (command === 'set-resume') {

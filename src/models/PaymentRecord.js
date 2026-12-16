@@ -3,7 +3,8 @@ const mongoose = require('mongoose');
 // 'processing' marks a record that one caller has claimed for fulfilment. Fulfilment only
 // ever claims 'pending' or 'failed' records (or a stale 'processing' one), so 'completed',
 // 'paid' and 'refunded' records are never reprocessed.
-const PAYMENT_STATUSES = ['pending', 'processing', 'paid', 'completed', 'failed', 'refunded'];
+// 'held': a captured payment that could not be applied and needs a person (or an explicit retry-held run) to resolve it.
+const PAYMENT_STATUSES = ['pending', 'processing', 'paid', 'completed', 'failed', 'refunded', 'held'];
 
 const PURCHASE_TYPES = ['subscription', 'zone_addon', 'jobs_addon', 'pay_per_job'];
 

@@ -16,6 +16,10 @@ const STUB_KEY_ID = 'rzp_test_QA_STUB_NOT_REAL';
 const STUB_KEY_SECRET = 'qa-stub-key-secret-not-real';
 const STUB_WEBHOOK_SECRET = 'qa-stub-webhook-secret-not-real';
 
+// Browser E2E runs the stub in its own long-lived server process against the SAME database the backend suite uses.
+// A per-process salt keeps its order and payment ids from ever colliding with another process's ids (unique indexes).
+const ID_SALT = process.env.QA_STUB_ID_SALT ? process.env.QA_STUB_ID_SALT + '_' : '';
+
 const state = {
   orders: new Map(),
   payments: new Map(),
@@ -91,7 +95,7 @@ const client = {
 
       state.counter += 1;
       const order = {
-        id: 'order_stub_' + state.counter,
+        id: 'order_stub_' + ID_SALT + state.counter,
         entity: 'order',
         amount: params.amount,
         currency: params.currency,
@@ -195,7 +199,7 @@ function payOrder(orderId, options) {
 
   state.counter += 1;
   const payment = {
-    id: 'pay_stub_' + state.counter,
+    id: 'pay_stub_' + ID_SALT + state.counter,
     entity: 'payment',
     order_id: opts.order_id === undefined ? orderId : opts.order_id,
     amount: opts.amount === undefined ? order.amount : opts.amount,

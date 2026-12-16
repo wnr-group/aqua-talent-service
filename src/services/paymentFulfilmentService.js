@@ -47,6 +47,18 @@ const OUTCOME = Object.freeze({
 // be claimed again. Safe because every grant below is independently idempotent.
 const STALE_PROCESSING_MS = 5 * 60 * 1000;
 
+// A record whose grant keeps failing is HELD after this many claimed attempts instead of being retried
+// forever by verify, the webhook, the order guard and reconciliation. Held is terminal until a person (or an
+// explicit retry-held reconciliation run, see docs/payment-reconciliation-and-held-recovery.md) resolves it.
+const MAX_FULFILMENT_ATTEMPTS = 10;
+
+// Failures a retry can never fix (the thing being granted no longer exists). These hold the record at once.
+const PERMANENT_ERROR_CODE = 'FULFILMENT_PERMANENT';
+
+const permanentError = (message) => Object.assign(new Error(message), { code: PERMANENT_ERROR_CODE });
+
+const HELD_MESSAGE = 'Your payment was received, but it could not be applied to your account automatically. It has been kept for review. Please do not pay again.';
+
 // Payment statuses accepted per source. Every source requires a CAPTURED payment: access is
 // never granted on an authorized (or failed, created, refunded) payment. An authorized
 // payment is reported as still processing and is fulfilled later by the webhook or
@@ -140,25 +152,36 @@ const checkGatewayPayment = (record, payment, source) => {
   return null;
 };
 
-const claimRecord = (recordId, payment) => PaymentRecord.findOneAndUpdate(
-  {
-    _id: recordId,
-    $or: [
-      { status: { $in: ['pending', 'failed'] } },
-      { status: 'processing', processingStartedAt: { $lt: new Date(Date.now() - STALE_PROCESSING_MS) } }
-    ]
-  },
-  {
-    $set: {
-      status: 'processing',
-      processingStartedAt: new Date(),
-      // Persist the gateway payment id as early as possible so it survives a crash.
-      ...(payment && payment.id ? { razorpayPaymentId: payment.id } : {})
+const claimRecord = async (recordId, payment, { retryHeld = false } = {}) => {
+  if (retryHeld) {
+    // An explicit recovery run: a held record goes back to pending with a fresh attempt budget, then is claimed
+    // through the normal atomic claim below. Only a record that is still held is touched.
+    await PaymentRecord.updateOne(
+      { _id: recordId, status: 'held' },
+      { $set: { status: 'pending', fulfilmentAttempts: 0, processingStartedAt: null } }
+    );
+  }
+
+  return PaymentRecord.findOneAndUpdate(
+    {
+      _id: recordId,
+      $or: [
+        { status: { $in: ['pending', 'failed'] } },
+        { status: 'processing', processingStartedAt: { $lt: new Date(Date.now() - STALE_PROCESSING_MS) } }
+      ]
     },
-    $inc: { fulfilmentAttempts: 1 }
-  },
-  { returnDocument: 'after' }
-);
+    {
+      $set: {
+        status: 'processing',
+        processingStartedAt: new Date(),
+        // Persist the gateway payment id as early as possible so it survives a crash.
+        ...(payment && payment.id ? { razorpayPaymentId: payment.id } : {})
+      },
+      $inc: { fulfilmentAttempts: 1 }
+    },
+    { returnDocument: 'after' }
+  );
+};
 
 // ---------------------------------------------------------------------------------------
 // Grants. Each one is idempotent on its own.
@@ -173,11 +196,11 @@ const grantSubscription = async (record) => {
   const student = await Student.findById(record.studentId);
 
   if (!student) {
-    throw new Error('Student not found for payment record');
+    throw permanentError('Student not found for payment record');
   }
 
   if (!record.serviceId) {
-    throw new Error('Service not linked to payment record');
+    throw permanentError('Service not linked to payment record');
   }
 
   // A plan deactivated after the order was placed must still be fulfilled: the customer
@@ -185,7 +208,7 @@ const grantSubscription = async (record) => {
   const service = await AvailableService.findById(record.serviceId);
 
   if (!service) {
-    throw new Error('Subscription service not found for payment record');
+    throw permanentError('Subscription service not found for payment record');
   }
 
   const result = await createOrUpgradeSubscriptionForStudent({
@@ -218,7 +241,7 @@ const resolveGrantSubscription = async (record) => {
   const student = await Student.findById(record.studentId);
 
   if (!student) {
-    throw new Error('Student not found for payment record');
+    throw permanentError('Student not found for payment record');
   }
 
   if (!student.currentSubscriptionId) {
@@ -234,6 +257,40 @@ const resolveGrantSubscription = async (record) => {
   const fresh = updated || await PaymentRecord.findById(record._id);
 
   return fresh.metadata.grantSubscriptionId;
+};
+
+// Where this add-on payment is applied. It is bound to a subscription on the first attempt so a retry can
+// recognise an earlier grant. If that subscription has since been replaced by an upgrade AND this payment was
+// not yet counted on it, the credits must follow the student to the CURRENT subscription: granting them to a
+// replaced subscription would silently lose them. A payment already counted on the old subscription stays
+// there (the upgrade carried those credits over), so it is never granted twice.
+// Returns { subscriptionId, zoneSubscriptionId }.
+const resolveGrantTarget = async (record, addonId) => {
+  const bound = await resolveGrantSubscription(record);
+  const student = await Student.findById(record.studentId).select('currentSubscriptionId');
+  const currentId = student && student.currentSubscriptionId;
+
+  if (!currentId || String(currentId) === String(bound)) {
+    return { subscriptionId: bound, zoneSubscriptionId: bound };
+  }
+
+  const alreadyCounted = await SubscriptionAddon.exists({ subscriptionId: bound, addonId, paymentRecordIds: record._id });
+
+  if (alreadyCounted) {
+    return { subscriptionId: bound, zoneSubscriptionId: currentId };
+  }
+
+  const rebound = await PaymentRecord.findOneAndUpdate(
+    { _id: record._id, 'metadata.grantSubscriptionId': bound },
+    { $set: { 'metadata.grantSubscriptionId': currentId } },
+    { returnDocument: 'after' }
+  );
+  const fresh = rebound || await PaymentRecord.findById(record._id);
+  const target = fresh.metadata.grantSubscriptionId;
+
+  log('payment_fulfilment_rebind', { recordId: String(record._id), type: record.purchaseType });
+
+  return { subscriptionId: target, zoneSubscriptionId: target };
 };
 
 // Counts this payment into SubscriptionAddon.quantity at most once. The quantity increment
@@ -291,10 +348,10 @@ const grantAddon = async (record) => {
   const addon = await Addon.findById(metadata.addonId);
 
   if (!addon || addon.type !== expectedType) {
-    throw new Error('Add-on not found for payment record');
+    throw permanentError('Add-on not found for payment record');
   }
 
-  const subscriptionId = await resolveGrantSubscription(record);
+  const { subscriptionId, zoneSubscriptionId } = await resolveGrantTarget(record, addon._id);
 
   await grantAddonQuantity(subscriptionId, addon._id, record._id);
 
@@ -303,10 +360,10 @@ const grantAddon = async (record) => {
 
     for (const zoneId of zoneIds) {
       await SubscriptionZone.updateOne(
-        { subscriptionId, zoneId },
+        { subscriptionId: zoneSubscriptionId, zoneId },
         {
           $setOnInsert: {
-            subscriptionId,
+            subscriptionId: zoneSubscriptionId,
             zoneId,
             source: 'addon',
             createdAt: new Date()
@@ -355,7 +412,7 @@ const grantPayPerJob = async (record) => {
   }
 
   if (!purchase) {
-    throw new Error('Pay-per-job purchase not found for payment record');
+    throw permanentError('Pay-per-job purchase not found for payment record');
   }
 
   // Already completed (an earlier attempt that stopped before finalizing the record).
@@ -397,10 +454,17 @@ const GRANTS = {
 
 const handleFailure = async (record, error, source) => {
   const conflictHandler = error && error.code ? POLICY_CONFLICT_HANDLERS[error.code] : null;
-  const held = conflictHandler ? conflictHandler(error) : null;
+  const permanent = error && error.code === PERMANENT_ERROR_CODE;
+  const overCap = (record.fulfilmentAttempts || 0) >= MAX_FULFILMENT_ATTEMPTS;
+  const held = conflictHandler
+    ? conflictHandler(error)
+    : ((permanent || overCap)
+      ? { reason: permanent ? 'PERMANENT_FAILURE' : 'MAX_ATTEMPTS_EXCEEDED', message: HELD_MESSAGE }
+      : null);
   const message = held ? `${held.reason}: ${error.message}` : String(error && error.message ? error.message : error);
 
-  // Back to pending, never completed: the payment record stays visible and recoverable. Only THIS caller's
+  // Back to pending (retryable) or, when a retry can never help, to the terminal 'held' state; never completed:
+  // the payment record stays visible and recoverable either way. Only THIS caller's
   // own claim is released: the claim is identified by the time it was taken. If this caller was too slow and
   // another caller took the record over (after the stale-claim window), that caller's live claim must not be
   // reset by this caller's late failure.
@@ -410,7 +474,7 @@ const handleFailure = async (record, error, source) => {
       status: 'processing',
       ...(record.processingStartedAt ? { processingStartedAt: record.processingStartedAt } : {})
     },
-    { $set: { status: 'pending', processingStartedAt: null, fulfilmentError: message.slice(0, 500) } }
+    { $set: { status: held ? 'held' : 'pending', processingStartedAt: null, fulfilmentError: message.slice(0, 500) } }
   );
 
   log('payment_fulfilment', {
@@ -437,7 +501,7 @@ const handleFailure = async (record, error, source) => {
  *                    payment: the gateway payment entity (id, order_id, amount, currency, status, ...) }
  * @returns { status: one of OUTCOME, record, subscriptionId?, reason?, message? }
  */
-const fulfilPaymentRecord = async (recordId, { source, payment } = {}) => {
+const fulfilPaymentRecord = async (recordId, { source, payment, retryHeld = false } = {}) => {
   const existing = await PaymentRecord.findById(recordId);
 
   if (!existing) {
@@ -451,6 +515,11 @@ const fulfilPaymentRecord = async (recordId, { source, payment } = {}) => {
 
   if (existing.status === 'refunded') {
     return { status: OUTCOME.HELD, record: existing, reason: 'REFUNDED', message: 'This payment was refunded.' };
+  }
+
+  // A held payment is never retried automatically: only an explicit retry-held run touches it.
+  if (existing.status === 'held' && !retryHeld) {
+    return { status: OUTCOME.HELD, record: existing, reason: 'HELD_FOR_REVIEW', message: HELD_MESSAGE };
   }
 
   const problem = checkGatewayPayment(existing, payment, source);
@@ -477,7 +546,7 @@ const fulfilPaymentRecord = async (recordId, { source, payment } = {}) => {
     return { status: OUTCOME.RETRYABLE_FAILURE, record: existing, reason: problem.reason, message: problem.reason };
   }
 
-  const claimed = await claimRecord(existing._id, payment);
+  const claimed = await claimRecord(existing._id, payment, { retryHeld });
 
   if (!claimed) {
     const latest = await PaymentRecord.findById(existing._id);
@@ -543,7 +612,7 @@ const fulfilPaymentRecord = async (recordId, { source, payment } = {}) => {
  * it. Used by the reconciliation script and by order creation for a paid, unfulfilled order.
  * Never creates records.
  */
-const fulfilFromGateway = async (recordId, { source = 'reconciliation', dryRun = false, gatewayTimeoutMs = null } = {}) => {
+const fulfilFromGateway = async (recordId, { source = 'reconciliation', dryRun = false, gatewayTimeoutMs = null, retryHeld = false } = {}) => {
   const record = await PaymentRecord.findById(recordId);
 
   if (!record) {
@@ -552,6 +621,10 @@ const fulfilFromGateway = async (recordId, { source = 'reconciliation', dryRun =
 
   if (record.status === 'completed' || record.status === 'paid') {
     return { status: OUTCOME.ALREADY_FULFILLED, record, subscriptionId: record.subscriptionId };
+  }
+
+  if (record.status === 'held' && !retryHeld) {
+    return { status: OUTCOME.HELD, record, reason: 'HELD_FOR_REVIEW', message: HELD_MESSAGE };
   }
 
   if (!record.razorpayOrderId) {
@@ -581,12 +654,14 @@ const fulfilFromGateway = async (recordId, { source = 'reconciliation', dryRun =
       : { status: 'would_fulfil', record, payment: captured };
   }
 
-  return fulfilPaymentRecord(record._id, { source, payment: captured });
+  return fulfilPaymentRecord(record._id, { source, payment: captured, retryHeld });
 };
 
 module.exports = {
   OUTCOME,
   STALE_PROCESSING_MS,
+  MAX_FULFILMENT_ATTEMPTS,
+  HELD_MESSAGE,
   ACCEPTED_PAYMENT_STATUS,
   POLICY_CONFLICT_HANDLERS,
   fulfilPaymentRecord,

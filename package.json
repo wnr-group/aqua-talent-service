@@ -12,7 +12,8 @@
     "reset": "node scripts/reset.js",
     "migrate:remove-company-spotlight": "node scripts/remove-company-spotlight.js",
     "repair:quota-subscription-status": "node scripts/repair-quota-subscription-status.js",
-    "reconcile:payments": "node scripts/reconcile-payments.js"
+    "reconcile:payments": "node scripts/reconcile-payments.js",
+    "verify:payment-indexes": "node scripts/verify-payment-indexes.js"
   },
   "keywords": [],
   "author": "",
