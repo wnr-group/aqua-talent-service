@@ -117,6 +117,9 @@ exports.getCurrentSubscription = async (req, res) => {
   }
 };
 
+// Payment states in which the current subscription's own fulfilment may not have finished yet.
+const IN_FLIGHT_PAYMENT_STATUSES = ['pending', 'processing'];
+
 const SAME_PLAN_ACTIVE_MESSAGE = 'You already have an active subscription to this plan with remaining applications. Please use your current quota or upgrade to a different plan.';
 
 const createSamePlanError = () => {
@@ -245,7 +248,10 @@ const createOrUpgradeSubscriptionForStudent = async ({
         if (currentSubscription.paymentRecordId) {
           const currentPayment = await PaymentRecord.findById(currentSubscription.paymentRecordId).select('status');
 
-          if (currentPayment && currentPayment.status !== 'completed') {
+          // Only a payment that is still being fulfilled blocks the upgrade. 'completed' and 'paid' are
+          // fulfilled; 'refunded', 'failed' and 'held' will not finish by waiting, so they must never lock a
+          // student out of a legitimate upgrade.
+          if (currentPayment && IN_FLIGHT_PAYMENT_STATUSES.includes(currentPayment.status)) {
             throw createUpgradeInProgressError();
           }
         }
@@ -462,7 +468,9 @@ exports.getPaymentHistory = async (req, res) => {
       return res.status(404).json({ error: 'Student not found' });
     }
 
+    // fulfilmentError holds internal exception text; it is for operators, not for the student's payment history.
     const payments = await PaymentRecord.find({ studentId: student._id })
+      .select('-fulfilmentError')
       .populate({
         path: 'subscriptionId',
         populate: {

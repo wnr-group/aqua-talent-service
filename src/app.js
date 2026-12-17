@@ -63,13 +63,19 @@ app.post('/api/webhooks/razorpay', paymentController.handleWebhook);
 app.get('/api/geo-location', paymentController.getGeoLocation);
 app.use('/', unsubscribeRoutes);
 
-import('./routes/testMailRoutes.mjs')
-  .then(({ default: testMailRouter }) => {
-    app.use('/api', testMailRouter);
-  })
-  .catch((error) => {
-    console.error('[test-mail] Failed to register test mail route', error);
-  });
+// GET /api/test-mail is an unauthenticated diagnostic that sends mail to a fixed address (R11). It is OFF
+// everywhere unless ENABLE_TEST_MAIL=true is set explicitly, so a deployment that forgets about it is safe.
+if ((process.env.ENABLE_TEST_MAIL || '').toLowerCase() === 'true') {
+  console.warn('[test-mail] ENABLE_TEST_MAIL=true: the unauthenticated /api/test-mail route is registered');
+
+  import('./routes/testMailRoutes.mjs')
+    .then(({ default: testMailRouter }) => {
+      app.use('/api', testMailRouter);
+    })
+    .catch((error) => {
+      console.error('[test-mail] Failed to register test mail route', error);
+    });
+}
 
 // Health check
 app.get('/api/health', (req, res) => {

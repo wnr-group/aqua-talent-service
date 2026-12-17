@@ -12,7 +12,8 @@
     "reset": "node scripts/reset.js",
     "migrate:remove-company-spotlight": "node scripts/remove-company-spotlight.js",
     "repair:quota-subscription-status": "node scripts/repair-quota-subscription-status.js",
-    "reconcile:payments": "node scripts/reconcile-payments.js"
+    "reconcile:payments": "node scripts/reconcile-payments.js",
+    "verify:payment-indexes": "node scripts/verify-payment-indexes.js"
   },
   "keywords": [],
   "author": "",
@@ -36,6 +37,7 @@
     "zod": "^4.3.6"
   },
   "devDependencies": {
-    "nodemon": "^3.1.11"
+    "nodemon": "^3.1.11",
+    "supertest": "7.1.0"
   }
 }
