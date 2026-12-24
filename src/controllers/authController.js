@@ -264,6 +264,28 @@ exports.getMe = async (req, res) => {
   }
 };
 
+// Same messages as the up-front username and email checks in registerCompany.
+const COMPANY_DUPLICATE_RESPONSES = {
+  username: { error: 'Username already taken' },
+  email: { error: 'Email already registered' }
+};
+
+// Removes the user created by a company registration whose company record could not be saved. A failed
+// cleanup is logged (no personal data) and never hides the original error.
+const rollbackCompanyRegistration = async (userId) => {
+  try {
+    await User.deleteOne({ _id: userId });
+  } catch (cleanupError) {
+    console.error(JSON.stringify({
+      event: 'registration_cleanup_failed',
+      type: 'company',
+      model: 'User',
+      id: String(userId),
+      error: describeRegistrationError(cleanupError)
+    }));
+  }
+};
+
 exports.registerCompany = async (req, res) => {
   try {
     const parsed = companyRegisterSchema.parse(req.body);
@@ -283,18 +305,48 @@ exports.registerCompany = async (req, res) => {
 
     const passwordHash = await bcrypt.hash(password, 10);
 
-    const user = await User.create({
-      username,
-      passwordHash,
-      userType: 'company'
-    });
+    // Two separate writes with no transaction. A duplicate that slipped past the checks above (two
+    // submissions racing) is answered with the same 409 messages as the checks. If the company record
+    // cannot be saved, the user created a moment earlier is removed again, so the username is not left
+    // taken by an account that can never log in or be approved (R1).
+    let user;
 
-    const company = await Company.create({
-      userId: user._id,  
-      name: companyName,
-      email,
-      status: 'pending'
-    });
+    try {
+      user = await User.create({
+        username,
+        passwordHash,
+        userType: 'company'
+      });
+    } catch (userError) {
+      const duplicateField = duplicateFieldFromError(userError);
+
+      if (duplicateField && COMPANY_DUPLICATE_RESPONSES[duplicateField]) {
+        return res.status(409).json(COMPANY_DUPLICATE_RESPONSES[duplicateField]);
+      }
+
+      throw userError;
+    }
+
+    let company;
+
+    try {
+      company = await Company.create({
+        userId: user._id,
+        name: companyName,
+        email,
+        status: 'pending'
+      });
+    } catch (companyError) {
+      await rollbackCompanyRegistration(user._id);
+
+      const duplicateField = duplicateFieldFromError(companyError);
+
+      if (duplicateField && COMPANY_DUPLICATE_RESPONSES[duplicateField]) {
+        return res.status(409).json(COMPANY_DUPLICATE_RESPONSES[duplicateField]);
+      }
+
+      throw companyError;
+    }
 
     res.status(201).json({
       success: true,
@@ -311,13 +363,19 @@ exports.registerCompany = async (req, res) => {
     }
 
   } catch (error) {
-  console.log("Register company error:", error);
-
   if (error.name === 'ZodError') {
     return res.status(400).json({
       error: error.issues?.[0]?.message || 'Invalid input'
     });
   }
+
+  // Name, code and field names only (see describeRegistrationError): the full error object can carry the
+  // submitted email or username (validation and duplicate-key errors embed them), so it is never logged.
+  console.error(JSON.stringify({
+    event: 'registration_failed',
+    type: 'company',
+    error: describeRegistrationError(error)
+  }));
 
   return res.status(500).json({
     error: 'Registration failed. Please try again.'
@@ -327,48 +385,139 @@ exports.registerCompany = async (req, res) => {
 };
 
 
+// ---------------------------------------------------------------------------------------
+// Student registration consistency (G1 / AC-1.3).
+//
+// Registration is three sequential writes (User, Student, free ActiveSubscription) plus a final
+// Student update, without a transaction. Consistency therefore rests on:
+//   1. Up-front checks that name the duplicate field (409).
+//   2. The unique database indexes, which stay the real guard against concurrent duplicates.
+//   3. Compensating cleanup: every record this attempt created is removed if a later step fails.
+// Cleanup cannot recover a crash of the process between a write and its cleanup (known limit).
+// ---------------------------------------------------------------------------------------
+
+const STUDENT_DUPLICATE_RESPONSES = {
+  username: { error: 'Username already taken', field: 'username' },
+  email: { error: 'Email already registered', field: 'email' },
+  studentId: { error: 'Student ID already registered', field: 'studentId' }
+};
+
+const findStudentRegistrationDuplicate = async ({ username, email, studentId }) => {
+  if (await User.exists({ username })) {
+    return 'username';
+  }
+
+  // Email uniqueness across all user types (student, company, admin).
+  if (await isEmailTaken(email)) {
+    return 'email';
+  }
+
+  if (await Student.exists({ studentId })) {
+    return 'studentId';
+  }
+
+  return null;
+};
+
+// Maps a MongoDB duplicate-key error (E11000) to the user-facing field, or null when the
+// duplicate is on something a user cannot fix.
+const duplicateFieldFromError = (error) => {
+  if (!error || error.code !== 11000) {
+    return null;
+  }
+
+  const keys = Object.keys(error.keyPattern || {});
+
+  return ['username', 'studentId', 'email'].find((field) => keys.includes(field)) || null;
+};
+
+// Log-safe description of an error. E11000 and validation messages embed the submitted values
+// (email, username), so those messages are never logged.
+const describeRegistrationError = (error) => {
+  const summary = {
+    name: error && error.name,
+    code: error && error.code
+  };
+
+  if (error && error.keyPattern) {
+    summary.keys = Object.keys(error.keyPattern);
+  }
+
+  if (error && error.name === 'ValidationError') {
+    summary.paths = Object.keys(error.errors || {});
+  } else if (error && error.code !== 11000) {
+    summary.message = String(error.message).slice(0, 200);
+  }
+
+  return summary;
+};
+
+const rollbackStudentRegistration = async (created) => {
+  // Reverse order of creation. A failed step is logged and the remaining steps still run.
+  const steps = [
+    { model: 'ActiveSubscription', Model: ActiveSubscription, id: created.subscriptionId },
+    { model: 'Student', Model: Student, id: created.studentId },
+    { model: 'User', Model: User, id: created.userId }
+  ];
+
+  for (const step of steps) {
+    if (!step.id) {
+      continue;
+    }
+
+    try {
+      await step.Model.deleteOne({ _id: step.id });
+    } catch (cleanupError) {
+      console.error(JSON.stringify({
+        event: 'registration_cleanup_failed',
+        type: 'student',
+        model: step.model,
+        id: String(step.id),
+        error: describeRegistrationError(cleanupError)
+      }));
+    }
+  }
+};
+
 exports.registerStudent = async (req, res) => {
+  const created = { userId: null, studentId: null, subscriptionId: null };
+
   try {
     const parsed = studentRegistrationSchema.parse(req.body);
 
-    const { fullName, username, email, password, profileLink, isDGShipping, studentId } = parsed;
+    const { fullName, username, email, password, profileLink, isDGShipping } = parsed;
+    const studentId = parsed.studentId.trim();
 
-    const existingUser = await User.findOne({ username });
+    const duplicateField = await findStudentRegistrationDuplicate({ username, email, studentId });
 
-    if (existingUser) {
-      return res.status(409).json({ error: 'Username already taken' });
-    }
-
-    // Check email uniqueness across all user types
-    const emailTaken = await isEmailTaken(email);
-    if (emailTaken) {
-      return res.status(409).json({ error: 'Email already registered' });
+    if (duplicateField) {
+      return res.status(409).json(STUDENT_DUPLICATE_RESPONSES[duplicateField]);
     }
 
     const passwordHash = await bcrypt.hash(password, 10);
-
- 
 
     const user = await User.create({
       username,
       passwordHash,
       userType: 'student'
     });
+    created.userId = user._id;
 
     // Get or create the free plan
     const freePlan = await AvailableService.getFreePlan();
 
     // Create student first (without subscription)
     const student = await Student.create({
-  userId: user._id,
-  studentId,
-  fullName,
-  email,
-  isDGShipping: isDGShipping || 'no',
-  profileLink: profileLink || null,
-  isHired: false,
-  subscriptionTier: 'free'
-});
+      userId: user._id,
+      studentId,
+      fullName,
+      email,
+      isDGShipping: isDGShipping || 'no',
+      profileLink: profileLink || null,
+      isHired: false,
+      subscriptionTier: 'free'
+    });
+    created.studentId = student._id;
 
     // Create free subscription with student ID
     const freeSubscription = await ActiveSubscription.create({
@@ -380,6 +529,7 @@ exports.registerStudent = async (req, res) => {
       autoRenew: false,
       applicationsUsed: 0
     });
+    created.subscriptionId = freeSubscription._id;
 
     // Update student with subscription ID
     await Student.findByIdAndUpdate(student._id, {
@@ -392,7 +542,21 @@ exports.registerStudent = async (req, res) => {
     if (error.name === 'ZodError') {
       return res.status(400).json({ error: error.issues?.[0]?.message || 'Invalid input' });
     }
-    console.error('Student registration error:', error);
+
+    console.error(JSON.stringify({
+      event: 'registration_failed',
+      type: 'student',
+      error: describeRegistrationError(error)
+    }));
+
+    await rollbackStudentRegistration(created);
+
+    const duplicateField = duplicateFieldFromError(error);
+
+    if (duplicateField) {
+      return res.status(409).json(STUDENT_DUPLICATE_RESPONSES[duplicateField]);
+    }
+
     res.status(500).json({ error: 'Registration failed. Please try again.' });
   }
 };
